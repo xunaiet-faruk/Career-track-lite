@@ -36,7 +36,7 @@ async function run() {
 
     const applicationsCollection = client.db("careerTrackLiteDB").collection("addapplication")
 
-    app.post("/applications", async (req, res) => {
+    app.post("/application", async (req, res) => {
       const data = req.body;
       const result = await applicationsCollection.insertOne(data);
       res.send(result);
@@ -60,7 +60,7 @@ async function run() {
 
     })
 
-   app.patch("/applications/:id", async (req, res) => {
+   app.patch("/application/:id", async (req, res) => {
 
       const id = req.params.id;
       const updatedData = req.body;
