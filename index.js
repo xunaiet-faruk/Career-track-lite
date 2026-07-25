@@ -8,6 +8,9 @@ const { MongoClient, ServerApiVersion, ObjectId } = require('mongodb');
 const nodemailer = require('nodemailer');
 const cron = require('node-cron');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
 
 dns.setServers(['8.8.8.8', '8.8.4.4']);
 
@@ -20,6 +23,37 @@ app.use(cors({
     credentials: true
 }));
 app.use(express.json());
+app.use('/uploads', express.static('uploads'));
+
+const uploadDir = './uploads';
+if (!fs.existsSync(uploadDir)) {
+    fs.mkdirSync(uploadDir);
+}
+
+const storage = multer.diskStorage({
+    destination: function (req, file, cb) {
+        cb(null, uploadDir);
+    },
+    filename: function (req, file, cb) {
+        const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
+        cb(null, file.fieldname + '-' + uniqueSuffix + path.extname(file.originalname));
+    }
+});
+
+const fileFilter = (req, file, cb) => {
+    const allowedTypes = ['application/pdf', 'application/msword', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'text/plain'];
+    if (allowedTypes.includes(file.mimetype)) {
+        cb(null, true);
+    } else {
+        cb(new Error('Only PDF, DOC, DOCX, and TXT files are allowed'), false);
+    }
+};
+
+const upload = multer({
+    storage: storage,
+    limits: { fileSize: 5 * 1024 * 1024 },
+    fileFilter: fileFilter
+});
 
 const uri = `mongodb+srv://${process.env.USER_NAME}:${process.env.USER_PASS}@cluster0.ot66xwb.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0`;
 
@@ -32,6 +66,7 @@ const client = new MongoClient(uri, {
 });
 
 let applicationsCollection;
+let resumesCollection;
 
 async function run() {
     try {
@@ -39,6 +74,7 @@ async function run() {
         await client.db("admin").command({ ping: 1 });
         console.log("✅ Connected to MongoDB");
         applicationsCollection = client.db("careerTrackLiteDB").collection("addapplication");
+        resumesCollection = client.db("careerTrackLiteDB").collection("resumes");
         console.log("📁 Collection ready");
     } catch (error) {
         console.error("❌ MongoDB Connection Error:", error);
@@ -81,7 +117,6 @@ async function analyzeInterviewDate(interviewDate) {
     return { daysLeft, status };
 }
 
-// AI দিয়ে জব রোল অনুযায়ী ১০টি প্রশ্ন ও উত্তর তৈরি (সরল করা হয়েছে)
 async function generateInterviewQA(jobRole, companyName) {
     const prompt = `
         Generate exactly 10 common interview questions and answers for a "${jobRole}" position at "${companyName}".
@@ -97,7 +132,6 @@ async function generateInterviewQA(jobRole, companyName) {
         const response = await result.response;
         const text = response.text();
         
-        // JSON খুঁজে বের করুন
         const jsonMatch = text.match(/\[[\s\S]*\]/);
         if (jsonMatch) {
             const parsed = JSON.parse(jsonMatch[0]);
@@ -106,7 +140,6 @@ async function generateInterviewQA(jobRole, companyName) {
             }
         }
         
-        // যদি JSON না পাওয়া যায়, ফallback প্রশ্ন
         return getFallbackQuestions(jobRole);
     } catch (error) {
         console.error('AI QA Error:', error);
@@ -114,49 +147,35 @@ async function generateInterviewQA(jobRole, companyName) {
     }
 }
 
-// Fallback Questions (যদি AI কাজ না করে)
 function getFallbackQuestions(jobRole) {
     const role = jobRole.toLowerCase();
     let questions = [];
     
     if (role.includes('frontend') || role.includes('react')) {
         questions = [
-            { question: "Tell me about yourself and your experience with frontend development?", answer: "I am a passionate frontend developer with expertise in React, JavaScript, and modern web technologies. I have built responsive and interactive web applications..." },
-            { question: "What are the key features of React?", answer: "React key features include Virtual DOM, JSX, Component-based architecture, One-way data binding, Hooks, and React Router for routing..." },
-            { question: "Explain the difference between state and props in React.", answer: "Props are read-only data passed from parent to child components. State is mutable data managed within a component using useState or useReducer hooks..." },
+            { question: "Tell me about yourself and your experience with frontend development?", answer: "I am a passionate frontend developer with expertise in React, JavaScript, and modern web technologies..." },
+            { question: "What are the key features of React?", answer: "React key features include Virtual DOM, JSX, Component-based architecture, One-way data binding, Hooks..." },
+            { question: "Explain the difference between state and props in React.", answer: "Props are read-only data passed from parent to child components. State is mutable data managed within a component..." },
             { question: "What is the virtual DOM and how does it work?", answer: "Virtual DOM is a lightweight copy of the real DOM. React uses it to track changes and efficiently update only the changed parts..." },
-            { question: "Explain useEffect hook with an example.", answer: "useEffect is used for side effects like API calls, subscriptions, or DOM manipulation. It runs after every render by default..." },
-            { question: "What is JSX and why is it used?", answer: "JSX is a syntax extension for JavaScript that allows writing HTML-like code in React. It makes React code more readable and easier to write..." },
-            { question: "How do you handle state management in large React applications?", answer: "For large applications, I use Redux, Context API, or Zustand. Redux provides centralized state management with predictable updates..." },
-            { question: "Explain the concept of lifting state up in React.", answer: "Lifting state up means moving shared state to the closest common ancestor component. This helps manage data flow between multiple child components..." },
-            { question: "What are React Hooks and why are they useful?", answer: "Hooks are functions that let you use state and lifecycle features in functional components. They make code cleaner and more reusable..." },
-            { question: "How do you optimize performance in React applications?", answer: "I use React.memo, useMemo, useCallback, code splitting, lazy loading, and proper key management for lists to optimize performance..." }
-        ];
-    } else if (role.includes('backend') || role.includes('node')) {
-        questions = [
-            { question: "Tell me about yourself and your backend development experience?", answer: "I am a backend developer with expertise in Node.js, Express, and database management. I build scalable and secure REST APIs..." },
-            { question: "What is Node.js and why is it used?", answer: "Node.js is a JavaScript runtime built on Chrome's V8 engine. It's used for building fast, scalable server-side applications..." },
-            { question: "Explain the event loop in Node.js.", answer: "The event loop is what allows Node.js to perform non-blocking I/O operations. It handles asynchronous operations and callbacks..." },
-            { question: "What is middleware in Express.js?", answer: "Middleware are functions that have access to the request and response objects. They can execute code, modify requests, end the request-response cycle..." },
-            { question: "How do you handle authentication in Node.js?", answer: "I use JWT (JSON Web Tokens) for authentication. Passport.js and bcrypt for password hashing and secure authentication flows..." },
-            { question: "Explain REST API design principles.", answer: "REST APIs use HTTP methods (GET, POST, PUT, DELETE), stateless communication, and resource-based URLs. Proper status codes and error handling are essential..." },
-            { question: "How do you connect to MongoDB from Node.js?", answer: "I use Mongoose or the native MongoDB driver. Mongoose provides schema validation, middleware, and query building capabilities..." },
-            { question: "What is the difference between SQL and NoSQL?", answer: "SQL databases are relational with predefined schemas (MySQL, PostgreSQL). NoSQL databases are document-based with flexible schemas (MongoDB)..." },
-            { question: "How do you handle errors in Node.js?", answer: "I use try-catch blocks, express error-handling middleware, and proper logging. I also implement global error handlers for uncaught exceptions..." },
-            { question: "Explain the concept of microservices.", answer: "Microservices is an architectural style where applications are composed of small, independent services. Each service runs its own process and communicates via APIs..." }
+            { question: "Explain useEffect hook with an example.", answer: "useEffect is used for side effects like API calls, subscriptions, or DOM manipulation..." },
+            { question: "What is JSX and why is it used?", answer: "JSX is a syntax extension for JavaScript that allows writing HTML-like code in React..." },
+            { question: "How do you handle state management in large React applications?", answer: "For large applications, I use Redux, Context API, or Zustand..." },
+            { question: "Explain the concept of lifting state up in React.", answer: "Lifting state up means moving shared state to the closest common ancestor component..." },
+            { question: "What are React Hooks and why are they useful?", answer: "Hooks are functions that let you use state and lifecycle features in functional components..." },
+            { question: "How do you optimize performance in React applications?", answer: "I use React.memo, useMemo, useCallback, code splitting, lazy loading..." }
         ];
     } else {
         questions = [
-            { question: "Tell me about yourself?", answer: "I am a passionate professional with experience in my field. I am dedicated to continuous learning and delivering high-quality work..." },
-            { question: "Why do you want to work at our company?", answer: "I admire your company's innovation and culture. I believe my skills align perfectly with your needs..." },
-            { question: "What are your greatest strengths?", answer: "My greatest strengths are problem-solving, teamwork, and adaptability. I can quickly learn new technologies..." },
-            { question: "Where do you see yourself in 5 years?", answer: "I see myself growing as a professional, taking on more responsibilities, and contributing to impactful projects..." },
-            { question: "How do you handle pressure and deadlines?", answer: "I prioritize tasks, communicate clearly, and work efficiently. I remain calm under pressure and deliver quality work..." },
-            { question: "Tell me about a challenge you faced at work.", answer: "I faced a challenging project where we had to deliver in a tight deadline. I organized the team, delegated tasks, and we delivered successfully..." },
-            { question: "Why should we hire you?", answer: "I bring a unique combination of technical skills and soft skills. I am passionate, reliable, and ready to contribute from day one..." },
-            { question: "What is your approach to problem-solving?", answer: "I break down problems into smaller parts, analyze each part, and find the most effective solution. I consult with team members when needed..." },
-            { question: "How do you stay updated with industry trends?", answer: "I follow industry blogs, attend webinars, take online courses, and participate in developer communities..." },
-            { question: "Do you have any questions for us?", answer: "I would like to know about the team culture, growth opportunities, and the technologies used in your projects..." }
+            { question: "Tell me about yourself?", answer: "I am a passionate professional with experience in my field..." },
+            { question: "Why do you want to work at our company?", answer: "I admire your company's innovation and culture..." },
+            { question: "What are your greatest strengths?", answer: "My greatest strengths are problem-solving, teamwork, and adaptability..." },
+            { question: "Where do you see yourself in 5 years?", answer: "I see myself growing as a professional, taking on more responsibilities..." },
+            { question: "How do you handle pressure and deadlines?", answer: "I prioritize tasks, communicate clearly, and work efficiently..." },
+            { question: "Tell me about a challenge you faced at work.", answer: "I faced a challenging project where we had to deliver in a tight deadline..." },
+            { question: "Why should we hire you?", answer: "I bring a unique combination of technical skills and soft skills..." },
+            { question: "What is your approach to problem-solving?", answer: "I break down problems into smaller parts, analyze each part..." },
+            { question: "How do you stay updated with industry trends?", answer: "I follow industry blogs, attend webinars, take online courses..." },
+            { question: "Do you have any questions for us?", answer: "I would like to know about the team culture, growth opportunities..." }
         ];
     }
     return questions;
@@ -202,12 +221,10 @@ async function generateAIReminder(interview, daysLeft, status) {
     }
 }
 
-// প্রতিদিন রিমাইন্ডার পাঠানোর ফাংশন
 async function sendDailyReminder(interview) {
     try {
         const { daysLeft, status } = await analyzeInterviewDate(interview.interviewDate);
         
-        // যদি ইন্টারভিউ পাস হয়ে যায় বা কমপ্লিট হয়ে যায়
         if (daysLeft < 0 || interview.interviewCompleted) {
             return;
         }
@@ -324,50 +341,259 @@ async function sendDailyReminder(interview) {
     }
 }
 
+// ==================== AI Resume Review Functions ====================
+
+async function analyzeResumeWithAI(resumeText, jobRole) {
+    const prompt = `
+        You are an expert resume reviewer. Analyze the following resume and provide a detailed evaluation.
+        
+        Resume Content:
+        ${resumeText}
+        
+        Target Job Role: ${jobRole || 'Not specified'}
+        
+        Provide a comprehensive analysis with:
+        
+        1. Overall Score (out of 100) - Calculate based on:
+           - Content Quality (25 points)
+           - Formatting and Structure (15 points)
+           - Keyword Optimization (20 points)
+           - Achievement Highlighting (20 points)
+           - Relevance to Job Role (20 points)
+        
+        2. Strengths - List 5 specific strengths of this resume
+        
+        3. Weaknesses - List 5 areas that need improvement
+        
+        4. Specific Suggestions - Provide actionable tips to improve:
+           - Content improvements
+           - Formatting suggestions
+           - Keyword additions
+           - Achievement rephrasing
+        
+        5. Missing Keywords - List important keywords missing for ${jobRole || 'this role'}
+        
+        6. Overall Recommendation - One sentence summary
+        
+        Format the response as JSON:
+        {
+            "score": number,
+            "strengths": ["strength1", "strength2", ...],
+            "weaknesses": ["weakness1", "weakness2", ...],
+            "suggestions": ["suggestion1", "suggestion2", ...],
+            "missingKeywords": ["keyword1", "keyword2", ...],
+            "recommendation": "One sentence recommendation"
+        }
+        
+        Return ONLY valid JSON.
+    `;
+
+    try {
+        const result = await model.generateContent(prompt);
+        const response = await result.response;
+        const text = response.text();
+        
+        const jsonMatch = text.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+            return JSON.parse(jsonMatch[0]);
+        }
+        return getFallbackResumeAnalysis();
+    } catch (error) {
+        console.error('AI Resume Analysis Error:', error);
+        return getFallbackResumeAnalysis();
+    }
+}
+
+function getFallbackResumeAnalysis() {
+    return {
+        score: 65,
+        strengths: [
+            "Good professional summary",
+            "Relevant experience mentioned",
+            "Educational background included",
+            "Skills section present",
+            "Professional tone maintained"
+        ],
+        weaknesses: [
+            "Lacks specific achievements with metrics",
+            "Formatting could be improved",
+            "Some sections are too brief",
+            "Missing keywords for the role",
+            "Could be more targeted"
+        ],
+        suggestions: [
+            "Add quantifiable achievements (e.g., increased sales by 20%)",
+            "Use bullet points for better readability",
+            "Include more relevant keywords",
+            "Expand on your technical skills",
+            "Customize for each job application"
+        ],
+        missingKeywords: [
+            "JavaScript",
+            "React",
+            "Node.js",
+            "MongoDB",
+            "REST API"
+        ],
+        recommendation: "A solid resume with room for improvement. Focus on adding measurable achievements and relevant keywords."
+    };
+}
+
+// ==================== API Routes for Resume ====================
+
+app.post("/api/resume/upload", upload.single('resume'), async (req, res) => {
+    try {
+        if (!req.file) {
+            return res.status(400).json({ error: 'No file uploaded' });
+        }
+
+        const { email, jobRole } = req.body;
+        
+        if (!email) {
+            return res.status(400).json({ error: 'User email is required' });
+        }
+
+        const filePath = req.file.path;
+        const fileUrl = `${req.protocol}://${req.get('host')}/uploads/${req.file.filename}`;
+
+        const resumeData = {
+            userEmail: email,
+            jobRole: jobRole || 'Not specified',
+            fileName: req.file.originalname,
+            filePath: filePath,
+            fileUrl: fileUrl,
+            fileSize: req.file.size,
+            fileType: req.file.mimetype,
+            uploadedAt: new Date().toISOString(),
+            status: 'pending'
+        };
+
+        const result = await resumesCollection.insertOne(resumeData);
+        
+        res.status(201).json({
+            success: true,
+            message: 'Resume uploaded successfully',
+            data: {
+                id: result.insertedId,
+                fileUrl: fileUrl,
+                fileName: req.file.originalname
+            }
+        });
+    } catch (error) {
+        console.error('Upload error:', error);
+        res.status(500).json({ error: 'Failed to upload resume' });
+    }
+});
+
+app.post("/api/resume/analyze", async (req, res) => {
+    try {
+        const { resumeId, jobRole } = req.body;
+        
+        if (!resumeId) {
+            return res.status(400).json({ error: 'Resume ID is required' });
+        }
+
+        const resume = await resumesCollection.findOne({ _id: new ObjectId(resumeId) });
+        
+        if (!resume) {
+            return res.status(404).json({ error: 'Resume not found' });
+        }
+
+        let resumeText = '';
+        try {
+            const fileContent = fs.readFileSync(resume.filePath, 'utf8');
+            resumeText = fileContent;
+        } catch (error) {
+            console.error('Error reading file:', error);
+            return res.status(400).json({ error: 'Could not read resume file' });
+        }
+
+        const analysis = await analyzeResumeWithAI(resumeText, jobRole || resume.jobRole || 'Not specified');
+
+        await resumesCollection.updateOne(
+            { _id: new ObjectId(resumeId) },
+            {
+                $set: {
+                    analysis: analysis,
+                    status: 'analyzed',
+                    analyzedAt: new Date().toISOString()
+                }
+            }
+        );
+
+        res.json({
+            success: true,
+            data: analysis
+        });
+    } catch (error) {
+        console.error('Analysis error:', error);
+        res.status(500).json({ error: 'Failed to analyze resume' });
+    }
+});
+
+app.get("/api/resume/:id", async (req, res) => {
+    try {
+        const { id } = req.params;
+        const resume = await resumesCollection.findOne({ _id: new ObjectId(id) });
+        
+        if (!resume) {
+            return res.status(404).json({ error: 'Resume not found' });
+        }
+
+        res.json({ success: true, data: resume });
+    } catch (error) {
+        console.error('Error fetching resume:', error);
+        res.status(500).json({ error: 'Failed to fetch resume' });
+    }
+});
+
+app.get("/api/resumes/:email", async (req, res) => {
+    try {
+        const { email } = req.params;
+        const resumes = await resumesCollection.find({ userEmail: email }).sort({ uploadedAt: -1 }).toArray();
+        res.json({ success: true, data: resumes });
+    } catch (error) {
+        console.error('Error fetching resumes:', error);
+        res.status(500).json({ error: 'Failed to fetch resumes' });
+    }
+});
+
 // ==================== CRON JOBS ====================
 
-// প্রতিদিন সকাল ৯টা, ১২টা এবং বিকাল ৩টায় চেক করবে
 cron.schedule('0 9,12,15 * * *', async () => {
     console.log('🔍 Checking for active interviews...');
     await sendDailyRemindersToAll();
 });
 
-// প্রতিদিন সকাল ৭টায় (এক্সট্রা)
 cron.schedule('0 7 * * *', async () => {
     console.log('🌅 Early morning interview check...');
     await sendDailyRemindersToAll();
 });
 
-// সব অ্যাক্টিভ ইন্টারভিউতে ডেইলি রিমাইন্ডার পাঠান
 async function sendDailyRemindersToAll() {
     try {
         const today = new Date().toISOString().split('T')[0];
         
-        // সব অ্যাক্টিভ ইন্টারভিউ খুঁজুন (যেগুলো কমপ্লিট হয়নি)
         const interviews = await applicationsCollection.find({
             status: 'Interview',
             interviewCompleted: { $ne: true },
-            interviewDate: { $gte: today } // আজ বা ভবিষ্যতের তারিখ
+            interviewDate: { $gte: today }
         }).toArray();
 
         console.log(`📧 Found ${interviews.length} active interviews for daily reminder`);
 
         for (const interview of interviews) {
-            // আজকে ইতিমধ্যে রিমাইন্ডার পাঠানো হয়েছে কিনা চেক করুন
             const lastSent = interview.lastReminderSent;
             const todayStr = new Date().toISOString().split('T')[0];
             
             if (!lastSent || !lastSent.includes(todayStr)) {
                 await sendDailyReminder(interview);
                 
-                // ডেটাবেস আপডেট করুন
                 await applicationsCollection.updateOne(
                     { _id: interview._id },
                     { 
                         $inc: { reminderCount: 1 },
-                        $set: { 
-                            lastReminderSent: new Date().toISOString()
-                        }
+                        $set: { lastReminderSent: new Date().toISOString() }
                     }
                 );
             }
@@ -377,13 +603,12 @@ async function sendDailyRemindersToAll() {
     }
 }
 
-// ==================== API Routes ====================
+// ==================== Original API Routes ====================
 
 app.post("/application", async (req, res) => {
     try {
         const data = req.body;
         
-        // ডেটাবেসে সেভ করুন
         const result = await applicationsCollection.insertOne({
             ...data,
             reminderCount: 0,
@@ -391,18 +616,14 @@ app.post("/application", async (req, res) => {
             createdAt: new Date().toISOString()
         });
         
-        // যেদিন অ্যাপ্লিকেশন যোগ করলো সেদিনই রিমাইন্ডার পাঠান
         if (data.interviewDate) {
             const { daysLeft, status } = await analyzeInterviewDate(data.interviewDate);
             if (daysLeft >= 0) {
-                // একটু delay দিয়ে পাঠান (ডেটাবেস সেভ হওয়ার পর)
                 setTimeout(async () => {
                     await sendDailyReminder(data);
                     await applicationsCollection.updateOne(
                         { _id: result.insertedId },
-                        { 
-                            $set: { lastReminderSent: new Date().toISOString() }
-                        }
+                        { $set: { lastReminderSent: new Date().toISOString() } }
                     );
                 }, 2000);
             }
@@ -509,4 +730,5 @@ app.listen(port, () => {
     console.log(`🚀 Server running on port ${port}`);
     console.log('🤖 AI Interview Reminder System Active');
     console.log('📅 Daily reminders at 7:00 AM, 9:00 AM, 12:00 PM, 3:00 PM');
+    console.log('📄 AI Resume Review System Active');
 });
