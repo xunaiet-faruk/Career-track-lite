@@ -67,24 +67,30 @@ const client = new MongoClient(uri, {
 
 let applicationsCollection;
 let resumesCollection;
+let learningPlansCollection;
 
+// ==================== DATABASE CONNECTION ====================
 async function run() {
     try {
         await client.connect();
         await client.db("admin").command({ ping: 1 });
         console.log("✅ Connected to MongoDB");
+        
         applicationsCollection = client.db("careerTrackLiteDB").collection("addapplication");
         resumesCollection = client.db("careerTrackLiteDB").collection("resumes");
-        console.log("📁 Collection ready");
+        learningPlansCollection = client.db("careerTrackLiteDB").collection("learningplans");
+        
+        console.log("📁 Collections ready:");
+        console.log("  - applications: ✅");
+        console.log("  - resumes: ✅");
+        console.log("  - learningPlans: ✅");
     } catch (error) {
         console.error("❌ MongoDB Connection Error:", error);
     }
 }
 run().catch(console.dir);
 
-// Your stored documents use "appDate" (not "interviewDate") and "jobTitle" (not "jobRole").
-// These helpers make every part of the reminder system tolerant of either field name,
-// which was the root cause of reminders never firing after the first email.
+// ==================== HELPER FUNCTIONS ====================
 const getInterviewDate = (app) => app.interviewDate || app.appDate;
 const getJobRole = (app) => app.jobRole || app.jobTitle;
 
@@ -110,9 +116,6 @@ async function generateWithGemini(prompt) {
     return response.text;
 }
 
-// Your users enter interviewDate/interviewTime as Bangladesh local time (UTC+6).
-// These helpers convert that into a real UTC instant so "hours left" is accurate
-// no matter what timezone the server itself runs in.
 const BDT_OFFSET_HOURS = 6;
 
 function getInterviewDateTimeUTC(dateStr, timeStr) {
@@ -157,8 +160,8 @@ async function analyzeInterviewDate(interviewDate) {
     return { daysLeft, status };
 }
 
+// ==================== AI INTERVIEW QA FUNCTIONS ====================
 async function generateInterviewQA(jobRole, companyName) {
-    // Validate inputs
     if (!jobRole || jobRole.trim() === '') {
         console.warn('⚠️ No job role provided, using generic questions');
         return getGenericFallbackQuestions();
@@ -167,7 +170,6 @@ async function generateInterviewQA(jobRole, companyName) {
     const role = jobRole.trim();
     const company = companyName?.trim() || 'the company';
 
-    // Create a role-specific prompt with clear instructions
     const prompt = `
 You are a senior technical interviewer specializing in ${role} roles. 
 Generate EXACTLY 10 interview questions and comprehensive answers for a "${role}" position at "${company}".
@@ -193,18 +195,12 @@ Return ONLY a JSON array with exactly 10 objects:
   ...
 ]
 
-Example of good ${role}-specific questions:
-- For React: "Explain how React's virtual DOM works and how it improves performance?"
-- For Python: "How do you handle memory management in Python?"
-- For Marketing: "How would you measure the ROI of a marketing campaign?"
-
 Generate questions NOW for ${role} role at ${company}. Return ONLY the JSON array, no other text.`;
 
     try {
         console.log(`🤖 Generating ${role}-specific questions for ${company}...`);
         const response = await generateWithGemini(prompt);
         
-        // Extract JSON from response
         const jsonMatch = response.match(/\[[\s\S]*\]/);
         if (!jsonMatch) {
             console.warn('⚠️ No JSON found in AI response, using fallback');
@@ -214,13 +210,11 @@ Generate questions NOW for ${role} role at ${company}. Return ONLY the JSON arra
         try {
             const questions = JSON.parse(jsonMatch[0]);
             
-            // Validate the response
             if (!Array.isArray(questions) || questions.length < 8) {
                 console.warn('⚠️ Invalid questions array length, using fallback');
                 return getRoleSpecificFallback(role, company);
             }
 
-            // Validate each question has required fields
             const validQuestions = questions.filter(q => 
                 q.question && 
                 q.answer && 
@@ -232,7 +226,6 @@ Generate questions NOW for ${role} role at ${company}. Return ONLY the JSON arra
 
             if (validQuestions.length >= 8) {
                 console.log(`✅ Generated ${validQuestions.length} valid questions for ${role}`);
-                // Return exactly 10 questions
                 while (validQuestions.length < 10) {
                     validQuestions.push({
                         question: `What's your experience with ${role} technologies?`,
@@ -256,12 +249,10 @@ Generate questions NOW for ${role} role at ${company}. Return ONLY the JSON arra
     }
 }
 
-// Role-specific fallback questions (only used if AI fails)
 function getRoleSpecificFallback(jobRole, companyName) {
     const role = jobRole.toLowerCase();
     const company = companyName || 'our company';
     
-    // Generic fallback for any role
     const genericQuestions = [
         {
             question: `What experience do you have with ${jobRole}?`,
@@ -305,11 +296,9 @@ function getRoleSpecificFallback(jobRole, companyName) {
         }
     ];
 
-    // Return 10 questions with role-specific customization
     return genericQuestions.map(q => ({
         question: q.question,
         answer: q.answer.replace(/\[.*?\]/g, match => {
-            // Replace placeholders with role-specific content
             if (match.includes('specific challenge')) {
                 return `a ${jobRole} challenge requiring innovative solutions`;
             } else if (match.includes('specific solution')) {
@@ -332,7 +321,6 @@ function getRoleSpecificFallback(jobRole, companyName) {
     }));
 }
 
-// Generic fallback for when no job role is provided
 function getGenericFallbackQuestions() {
     return [
         {
@@ -412,6 +400,88 @@ function getFallbackQuestions(jobRole) {
     return questions;
 }
 
+// ==================== AI LEARNING PLAN FUNCTIONS ====================
+async function generateDailyLesson(jobRole, day, totalDays) {
+    const prompt = `
+You are an expert career coach and technical trainer. Create a daily learning lesson for a "${jobRole}" professional.
+
+Day ${day} of ${totalDays} days learning plan.
+
+Create a comprehensive daily lesson with:
+
+1. **Lesson Title**: Catchy and professional title
+2. **Learning Objectives**: 3-5 specific objectives for today
+3. **Main Topic**: Detailed explanation of today's topic (200-300 words)
+4. **Key Concepts**: 5-7 bullet points of key takeaways
+5. **Practical Exercise**: A hands-on task to practice
+6. **Resources**: 3-5 recommended resources (articles, videos, documentation)
+7. **Quiz**: 3 multiple choice questions with answers
+8. **Daily Challenge**: A challenging task to push skills
+
+Make it specific to ${jobRole} role. Content should be practical, actionable, and career-focused.
+
+Return ONLY a JSON object with this structure:
+{
+    "title": "Lesson title",
+    "objectives": ["objective1", "objective2", ...],
+    "mainTopic": "Detailed explanation...",
+    "keyConcepts": ["concept1", "concept2", ...],
+    "practicalExercise": "Exercise description...",
+    "resources": ["Resource 1", "Resource 2", ...],
+    "quiz": [
+        {"question": "Q1?", "options": ["A", "B", "C", "D"], "answer": 0},
+        {"question": "Q2?", "options": ["A", "B", "C", "D"], "answer": 1}
+    ],
+    "dailyChallenge": "Challenge description..."
+}`;
+
+    try {
+        console.log(`🤖 Generating Day ${day} lesson for ${jobRole}...`);
+        const response = await generateWithGemini(prompt);
+        
+        const jsonMatch = response.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+            return JSON.parse(jsonMatch[0]);
+        }
+        return getFallbackLesson(day, jobRole);
+    } catch (error) {
+        console.error('AI Lesson Error:', error.message);
+        return getFallbackLesson(day, jobRole);
+    }
+}
+
+function getFallbackLesson(day, jobRole) {
+    return {
+        title: `Day ${day}: Mastering ${jobRole} Fundamentals`,
+        objectives: [
+            `Understand core ${jobRole} concepts`,
+            `Learn practical ${jobRole} techniques`,
+            `Apply knowledge to real-world scenarios`
+        ],
+        mainTopic: `Today we'll explore essential ${jobRole} skills and best practices...`,
+        keyConcepts: [
+            `Core ${jobRole} principles`,
+            `Best practices and patterns`,
+            `Common tools and technologies`
+        ],
+        practicalExercise: `Practice implementing a ${jobRole} feature...`,
+        resources: [
+            `Official ${jobRole} documentation`,
+            `Online course on ${jobRole}`,
+            `Community forums and discussions`
+        ],
+        quiz: [
+            {
+                question: `What is the most important skill for ${jobRole}?`,
+                options: ['Technical skills', 'Communication', 'Problem-solving', 'All of the above'],
+                answer: 3
+            }
+        ],
+        dailyChallenge: `Build a small project using ${jobRole} skills...`
+    };
+}
+
+// ==================== AI REMINDER FUNCTIONS ====================
 async function generateAIReminder(interview, daysLeft, status) {
     const dateValue = getInterviewDate(interview);
     const roleValue = getJobRole(interview);
@@ -591,8 +661,7 @@ async function sendDailyReminder(interview) {
     }
 }
 
-// ==================== AI Resume Review Functions ====================
-
+// ==================== AI RESUME REVIEW FUNCTIONS ====================
 async function analyzeResumeWithAI(resumeText, jobRole) {
     const prompt = `
         You are an expert resume reviewer. Analyze the following resume and provide a detailed evaluation.
@@ -687,8 +756,9 @@ function getFallbackResumeAnalysis() {
     };
 }
 
-// ==================== API Routes for Resume ====================
+// ==================== API ROUTES ====================
 
+// ===== RESUME ROUTES =====
 app.post("/api/resume/upload", upload.single('resume'), async (req, res) => {
     try {
         if (!req.file) {
@@ -778,34 +848,6 @@ app.post("/api/resume/analyze", async (req, res) => {
         res.status(500).json({ error: 'Failed to analyze resume' });
     }
 });
-// New endpoint for generating questions on-demand
-app.post("/api/generate-questions", async (req, res) => {
-    try {
-        const { jobRole, companyName } = req.body;
-        
-        if (!jobRole) {
-            return res.status(400).json({ 
-                success: false, 
-                error: 'Job role is required' 
-            });
-        }
-
-        const questions = await generateInterviewQA(jobRole, companyName);
-        
-        res.json({
-            success: true,
-            questions: questions,
-            role: jobRole,
-            company: companyName
-        });
-    } catch (error) {
-        console.error('Error generating questions:', error);
-        res.status(500).json({ 
-            success: false, 
-            error: 'Failed to generate interview questions' 
-        });
-    }
-});
 
 app.get("/api/resume/:id", async (req, res) => {
     try {
@@ -834,89 +876,376 @@ app.get("/api/resumes/:email", async (req, res) => {
     }
 });
 
-// ==================== CRON JOBS ====================
-
-// TEMPORARY TEST SCHEDULE — runs every 15 minutes so you can quickly verify
-// that the "2 reminders/day once daysLeft <= 1" logic actually fires twice.
-// Once you're confident it works, delete this block and un-comment the
-// production schedule below it.
-cron.schedule('*/15 * * * *', async () => {
-    console.log('🧪 [TEST MODE] Reminder check (every 15 min)...');
-    await sendDailyRemindersToAll();
-});
-
-// PRODUCTION SCHEDULE — restore this (and remove the test block above)
-// once you're done testing:
-//
-// cron.schedule('0 9,12,15 * * *', async () => {
-//     console.log('🔍 Checking for active interviews...');
-//     await sendDailyRemindersToAll();
-// });
-//
-// cron.schedule('0 7 * * *', async () => {
-//     console.log('🌅 Early morning interview check...');
-//     await sendDailyRemindersToAll();
-// });
-
-// Runs up to 4 times a day (7, 9, 12, 15). For each interview still within
-// the 4-day reminder window, this sends 1 email/day normally, or 2 emails/day
-// once daysLeft <= 1 — using remindersSentToday + lastReminderDate as a quota
-// that resets automatically whenever the date changes.
-async function sendDailyRemindersToAll() {
+app.delete("/api/resume/:id", async (req, res) => {
     try {
-        const todayStr = new Date().toISOString().split('T')[0];
+        const { id } = req.params;
+        
+        const resume = await resumesCollection.findOne({ _id: new ObjectId(id) });
+        
+        if (!resume) {
+            return res.status(404).json({ 
+                success: false, 
+                error: 'Resume not found' 
+            });
+        }
 
-        const interviews = await applicationsCollection.find({
-            status: 'Interview',
-            interviewCompleted: { $ne: true }
-        }).toArray();
-
-        console.log(`🔍 Found ${interviews.length} interview-status applications to evaluate`);
-
-        for (const interview of interviews) {
-            const dateValue = getInterviewDate(interview);
-            if (!dateValue) {
-                console.log(`⚠️ Skipping ${interview.companyName} — no interview/app date on record`);
-                continue;
+        try {
+            if (resume.filePath && fs.existsSync(resume.filePath)) {
+                fs.unlinkSync(resume.filePath);
+                console.log(`🗑️ File deleted: ${resume.filePath}`);
             }
+        } catch (fileError) {
+            console.error('Error deleting file:', fileError);
+        }
 
-            const { daysLeft } = await analyzeInterviewDate(dateValue);
-
-            if (daysLeft < 0 || daysLeft > 4) {
-                continue;
-            }
-
-            const targetCount = daysLeft <= 1 ? 2 : 1;
-            const sentToday = interview.lastReminderDate === todayStr ? (interview.remindersSentToday || 0) : 0;
-
-            if (sentToday >= targetCount) {
-                continue;
-            }
-
-            const sent = await sendDailyReminder(interview);
-            if (!sent) continue;
-
-            await applicationsCollection.updateOne(
-                { _id: interview._id },
-                {
-                    $inc: { reminderCount: 1 },
-                    $set: {
-                        lastReminderSent: new Date().toISOString(),
-                        lastReminderDate: todayStr,
-                        remindersSentToday: sentToday + 1
-                    }
-                }
-            );
-
-            console.log(`✅ Reminder ${sentToday + 1}/${targetCount} sent to ${interview.userEmail} for ${interview.companyName}`);
+        const result = await resumesCollection.deleteOne({ _id: new ObjectId(id) });
+        
+        if (result.deletedCount === 1) {
+            res.json({ 
+                success: true, 
+                message: 'Resume deleted successfully' 
+            });
+        } else {
+            res.status(404).json({ 
+                success: false, 
+                error: 'Resume not found' 
+            });
         }
     } catch (error) {
-        console.error('Error in sendDailyRemindersToAll:', error);
+        console.error('Error deleting resume:', error);
+        res.status(500).json({ 
+            success: false, 
+            error: 'Failed to delete resume' 
+        });
     }
-}
+});
 
-// ==================== Original API Routes ====================
+// ===== INTERVIEW QUESTIONS ROUTE =====
+app.post("/api/generate-questions", async (req, res) => {
+    try {
+        const { jobRole, companyName } = req.body;
+        
+        if (!jobRole) {
+            return res.status(400).json({ 
+                success: false, 
+                error: 'Job role is required' 
+            });
+        }
 
+        const questions = await generateInterviewQA(jobRole, companyName);
+        
+        res.json({
+            success: true,
+            questions: questions,
+            role: jobRole,
+            company: companyName
+        });
+    } catch (error) {
+        console.error('Error generating questions:', error);
+        res.status(500).json({ 
+            success: false, 
+            error: 'Failed to generate interview questions' 
+        });
+    }
+});
+
+// ===== LEARNING PLAN ROUTES =====
+app.post("/api/learning-plan/create", async (req, res) => {
+    try {
+        const { userEmail, jobRole, totalDays = 30 } = req.body;
+        
+        if (!userEmail || !jobRole) {
+            return res.status(400).json({ 
+                success: false, 
+                error: 'User email and job role are required' 
+            });
+        }
+
+        const existingPlan = await learningPlansCollection.findOne({ 
+            userEmail, 
+            jobRole,
+            isActive: true 
+        });
+
+        if (existingPlan) {
+            return res.json({ 
+                success: true, 
+                data: existingPlan,
+                message: 'Existing learning plan found' 
+            });
+        }
+
+        const day1Lesson = await generateDailyLesson(jobRole, 1, totalDays);
+
+        const plan = {
+            userEmail,
+            jobRole,
+            totalDays,
+            currentDay: 1,
+            isActive: true,
+            startedAt: new Date().toISOString(),
+            lastUpdated: new Date().toISOString(),
+            lessons: [
+                {
+                    day: 1,
+                    ...day1Lesson,
+                    completed: false,
+                    completedAt: null,
+                    quizScore: null,
+                    notes: ''
+                }
+            ],
+            progress: {
+                completedDays: 0,
+                totalQuizzesPassed: 0,
+                averageScore: 0,
+                streak: 0,
+                lastActivity: new Date().toISOString()
+            }
+        };
+
+        const result = await learningPlansCollection.insertOne(plan);
+        
+        res.status(201).json({
+            success: true,
+            data: { ...plan, _id: result.insertedId },
+            message: 'Learning plan created successfully!'
+        });
+    } catch (error) {
+        console.error('Error creating learning plan:', error);
+        res.status(500).json({ 
+            success: false, 
+            error: 'Failed to create learning plan' 
+        });
+    }
+});
+
+app.get("/api/learning-plan/today/:userEmail", async (req, res) => {
+    try {
+        const { userEmail } = req.params;
+        
+        const plan = await learningPlansCollection.findOne({ 
+            userEmail, 
+            isActive: true 
+        });
+
+        if (!plan) {
+            return res.status(404).json({ 
+                success: false, 
+                error: 'No active learning plan found' 
+            });
+        }
+
+        const today = new Date().toISOString().split('T')[0];
+        const lastUpdated = new Date(plan.lastUpdated).toISOString().split('T')[0];
+
+        if (today !== lastUpdated && plan.currentDay < plan.totalDays) {
+            const newDay = plan.currentDay + 1;
+            const newLesson = await generateDailyLesson(
+                plan.jobRole, 
+                newDay, 
+                plan.totalDays
+            );
+
+            plan.lessons.push({
+                day: newDay,
+                ...newLesson,
+                completed: false,
+                completedAt: null,
+                quizScore: null,
+                notes: ''
+            });
+
+            plan.currentDay = newDay;
+            plan.lastUpdated = new Date().toISOString();
+
+            await learningPlansCollection.updateOne(
+                { _id: plan._id },
+                { 
+                    $set: { 
+                        currentDay: newDay,
+                        lastUpdated: plan.lastUpdated,
+                        lessons: plan.lessons
+                    } 
+                }
+            );
+        }
+
+        const todayLesson = plan.lessons.find(l => l.day === plan.currentDay);
+        
+        res.json({
+            success: true,
+            data: {
+                plan: {
+                    ...plan,
+                    todayLesson,
+                    progress: plan.progress
+                }
+            }
+        });
+    } catch (error) {
+        console.error('Error fetching today\'s lesson:', error);
+        res.status(500).json({ 
+            success: false, 
+            error: 'Failed to fetch learning plan' 
+        });
+    }
+});
+
+app.post("/api/learning-plan/complete-lesson", async (req, res) => {
+    try {
+        const { userEmail, lessonDay, quizAnswers, notes } = req.body;
+        
+        const plan = await learningPlansCollection.findOne({ 
+            userEmail, 
+            isActive: true 
+        });
+
+        if (!plan) {
+            return res.status(404).json({ 
+                success: false, 
+                error: 'No active learning plan found' 
+            });
+        }
+
+        const lessonIndex = plan.lessons.findIndex(l => l.day === lessonDay);
+        if (lessonIndex === -1) {
+            return res.status(404).json({ 
+                success: false, 
+                error: 'Lesson not found' 
+            });
+        }
+
+        const lesson = plan.lessons[lessonIndex];
+        
+        let quizScore = null;
+        if (quizAnswers && lesson.quiz) {
+            let correct = 0;
+            lesson.quiz.forEach((q, i) => {
+                if (quizAnswers[i] === q.answer) correct++;
+            });
+            quizScore = Math.round((correct / lesson.quiz.length) * 100);
+        }
+
+        plan.lessons[lessonIndex].completed = true;
+        plan.lessons[lessonIndex].completedAt = new Date().toISOString();
+        plan.lessons[lessonIndex].quizScore = quizScore;
+        if (notes) plan.lessons[lessonIndex].notes = notes;
+
+        plan.progress.completedDays += 1;
+        if (quizScore !== null && quizScore >= 70) {
+            plan.progress.totalQuizzesPassed += 1;
+        }
+        
+        const allScores = plan.lessons
+            .filter(l => l.quizScore !== null)
+            .map(l => l.quizScore);
+        if (allScores.length > 0) {
+            plan.progress.averageScore = Math.round(
+                allScores.reduce((a, b) => a + b, 0) / allScores.length
+            );
+        }
+
+        const today = new Date().toISOString().split('T')[0];
+        const lastActivity = new Date(plan.progress.lastActivity).toISOString().split('T')[0];
+        if (today === lastActivity) {
+            plan.progress.streak += 1;
+        } else {
+            const yesterday = new Date();
+            yesterday.setDate(yesterday.getDate() - 1);
+            const yesterdayStr = yesterday.toISOString().split('T')[0];
+            if (lastActivity === yesterdayStr) {
+                plan.progress.streak += 1;
+            } else {
+                plan.progress.streak = 1;
+            }
+        }
+        plan.progress.lastActivity = new Date().toISOString();
+
+        if (plan.progress.completedDays >= plan.totalDays) {
+            plan.isActive = false;
+            plan.completedAt = new Date().toISOString();
+        }
+
+        await learningPlansCollection.updateOne(
+            { _id: plan._id },
+            { 
+                $set: { 
+                    lessons: plan.lessons,
+                    progress: plan.progress,
+                    isActive: plan.isActive,
+                    completedAt: plan.completedAt
+                } 
+            }
+        );
+
+        res.json({
+            success: true,
+            data: {
+                completed: true,
+                quizScore: quizScore,
+                progress: plan.progress,
+                message: quizScore >= 70 ? '🎉 Great job! Lesson completed!' : '📚 Lesson completed! Keep practicing!'
+            }
+        });
+    } catch (error) {
+        console.error('Error completing lesson:', error);
+        res.status(500).json({ 
+            success: false, 
+            error: 'Failed to complete lesson' 
+        });
+    }
+});
+
+app.get("/api/learning-plan/overview/:userEmail", async (req, res) => {
+    try {
+        const { userEmail } = req.params;
+        
+        const plan = await learningPlansCollection.findOne({ 
+            userEmail 
+        });
+
+        if (!plan) {
+            return res.status(404).json({ 
+                success: false, 
+                error: 'No learning plan found' 
+            });
+        }
+
+        const totalLessons = plan.lessons.length;
+        const completedLessons = plan.lessons.filter(l => l.completed).length;
+        const completionRate = totalLessons > 0 ? Math.round((completedLessons / plan.totalDays) * 100) : 0;
+
+        res.json({
+            success: true,
+            data: {
+                plan: {
+                    jobRole: plan.jobRole,
+                    totalDays: plan.totalDays,
+                    currentDay: plan.currentDay,
+                    isActive: plan.isActive,
+                    startedAt: plan.startedAt,
+                    completedAt: plan.completedAt
+                },
+                progress: {
+                    ...plan.progress,
+                    completionRate,
+                    totalLessons,
+                    completedLessons
+                },
+                recentLessons: plan.lessons.slice(-5).reverse()
+            }
+        });
+    } catch (error) {
+        console.error('Error fetching overview:', error);
+        res.status(500).json({ 
+            success: false, 
+            error: 'Failed to fetch overview' 
+        });
+    }
+});
+
+// ===== APPLICATION ROUTES =====
 app.post("/application", async (req, res) => {
     try {
         const data = req.body;
@@ -1087,13 +1416,75 @@ app.post("/api/send-reminder", async (req, res) => {
     }
 });
 
+// ===== CRON JOBS =====
+cron.schedule('*/15 * * * *', async () => {
+    console.log('🧪 [TEST MODE] Reminder check (every 15 min)...');
+    await sendDailyRemindersToAll();
+});
+
+async function sendDailyRemindersToAll() {
+    try {
+        const todayStr = new Date().toISOString().split('T')[0];
+
+        const interviews = await applicationsCollection.find({
+            status: 'Interview',
+            interviewCompleted: { $ne: true }
+        }).toArray();
+
+        console.log(`🔍 Found ${interviews.length} interview-status applications to evaluate`);
+
+        for (const interview of interviews) {
+            const dateValue = getInterviewDate(interview);
+            if (!dateValue) {
+                console.log(`⚠️ Skipping ${interview.companyName} — no interview/app date on record`);
+                continue;
+            }
+
+            const { daysLeft } = await analyzeInterviewDate(dateValue);
+
+            if (daysLeft < 0 || daysLeft > 4) {
+                continue;
+            }
+
+            const targetCount = daysLeft <= 1 ? 2 : 1;
+            const sentToday = interview.lastReminderDate === todayStr ? (interview.remindersSentToday || 0) : 0;
+
+            if (sentToday >= targetCount) {
+                continue;
+            }
+
+            const sent = await sendDailyReminder(interview);
+            if (!sent) continue;
+
+            await applicationsCollection.updateOne(
+                { _id: interview._id },
+                {
+                    $inc: { reminderCount: 1 },
+                    $set: {
+                        lastReminderSent: new Date().toISOString(),
+                        lastReminderDate: todayStr,
+                        remindersSentToday: sentToday + 1
+                    }
+                }
+            );
+
+            console.log(`✅ Reminder ${sentToday + 1}/${targetCount} sent to ${interview.userEmail} for ${interview.companyName}`);
+        }
+    } catch (error) {
+        console.error('Error in sendDailyRemindersToAll:', error);
+    }
+}
+
+// ===== ROOT ROUTE =====
 app.get("/", (req, res) => {
     res.send("🚀 CareerTrack AI Server Running");
 });
 
+// ===== START SERVER =====
 app.listen(port, () => {
     console.log(`🚀 Server running on port ${port}`);
     console.log('🤖 AI Interview Reminder System Active');
     console.log('📅 Daily reminders at 7:00 AM, 9:00 AM, 12:00 PM, 3:00 PM');
     console.log('📄 AI Resume Review System Active');
+    console.log('📚 AI Daily Learning Plan System Active');
 });
