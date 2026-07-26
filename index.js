@@ -7,7 +7,7 @@ const dns = require('dns');
 const { MongoClient, ServerApiVersion, ObjectId } = require('mongodb');
 const nodemailer = require('nodemailer');
 const cron = require('node-cron');
-const { GoogleGenerativeAI } = require('@google/generative-ai');
+const { GoogleGenAI } = require('@google/genai');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
@@ -82,6 +82,12 @@ async function run() {
 }
 run().catch(console.dir);
 
+// Your stored documents use "appDate" (not "interviewDate") and "jobTitle" (not "jobRole").
+// These helpers make every part of the reminder system tolerant of either field name,
+// which was the root cause of reminders never firing after the first email.
+const getInterviewDate = (app) => app.interviewDate || app.appDate;
+const getJobRole = (app) => app.jobRole || app.jobTitle;
+
 const transporter = nodemailer.createTransport({
     service: 'gmail',
     auth: {
@@ -93,15 +99,49 @@ const transporter = nodemailer.createTransport({
     }
 });
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
+const genAI = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+const GEMINI_MODEL = 'gemini-2.5-flash';
+
+async function generateWithGemini(prompt) {
+    const response = await genAI.models.generateContent({
+        model: GEMINI_MODEL,
+        contents: prompt
+    });
+    return response.text;
+}
+
+// Your users enter interviewDate/interviewTime as Bangladesh local time (UTC+6).
+// These helpers convert that into a real UTC instant so "hours left" is accurate
+// no matter what timezone the server itself runs in.
+const BDT_OFFSET_HOURS = 6;
+
+function getInterviewDateTimeUTC(dateStr, timeStr) {
+    if (!dateStr) return null;
+    const [year, month, day] = dateStr.split('-').map(Number);
+    const [hour, minute] = (timeStr || '00:00').split(':').map(Number);
+    return new Date(Date.UTC(year, month - 1, day, hour - BDT_OFFSET_HOURS, minute || 0));
+}
+
+function getHoursLeftLabel(dateStr, timeStr) {
+    const target = getInterviewDateTimeUTC(dateStr, timeStr);
+    if (!target || !timeStr) return null;
+    const diffMs = target.getTime() - Date.now();
+    if (diffMs <= 0) return 'Interview time has passed';
+    const totalMinutes = Math.round(diffMs / 60000);
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    if (hours <= 0) return `${minutes} minute${minutes === 1 ? '' : 's'} left`;
+    return `${hours}h ${minutes}m left`;
+}
 
 async function analyzeInterviewDate(interviewDate) {
     const today = new Date();
+    today.setHours(0, 0, 0, 0);
     const interview = new Date(interviewDate);
+    interview.setHours(0, 0, 0, 0);
     const diffTime = interview - today;
-    const daysLeft = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-    
+    const daysLeft = Math.round(diffTime / (1000 * 60 * 60 * 24));
+
     let status = '';
     if (daysLeft < 0) {
         status = 'passed';
@@ -118,37 +158,228 @@ async function analyzeInterviewDate(interviewDate) {
 }
 
 async function generateInterviewQA(jobRole, companyName) {
+    // Validate inputs
+    if (!jobRole || jobRole.trim() === '') {
+        console.warn('⚠️ No job role provided, using generic questions');
+        return getGenericFallbackQuestions();
+    }
+
+    const role = jobRole.trim();
+    const company = companyName?.trim() || 'the company';
+
+    // Create a role-specific prompt with clear instructions
     const prompt = `
-        Generate exactly 10 common interview questions and answers for a "${jobRole}" position at "${companyName}".
-        
-        Return ONLY a JSON array. Each object must have "question" and "answer" fields.
-        Example: [{"question":"Tell me about yourself?","answer":"I am a passionate..."}]
-        
-        Make questions specific to ${jobRole} role. Include both technical and behavioral questions.
-    `;
+You are a senior technical interviewer specializing in ${role} roles. 
+Generate EXACTLY 10 interview questions and comprehensive answers for a "${role}" position at "${company}".
+
+CRITICAL REQUIREMENTS:
+1. Questions MUST be specific to ${role} role - no generic questions
+2. Include a mix of:
+   - 4 technical questions specific to ${role} technologies and concepts
+   - 3 behavioral questions relevant to ${role} professionals
+   - 2 situational/problem-solving questions for ${role} scenarios
+   - 1 culture/fit question tailored to ${role} roles
+
+3. Each answer should be:
+   - Detailed and comprehensive (minimum 2-3 sentences)
+   - Professional and well-structured
+   - Include specific examples where applicable
+
+4. Make questions relevant to ${role} industry standards and best practices
+
+Return ONLY a JSON array with exactly 10 objects:
+[
+  {"question": "Specific ${role} question here?", "answer": "Detailed answer here..."},
+  ...
+]
+
+Example of good ${role}-specific questions:
+- For React: "Explain how React's virtual DOM works and how it improves performance?"
+- For Python: "How do you handle memory management in Python?"
+- For Marketing: "How would you measure the ROI of a marketing campaign?"
+
+Generate questions NOW for ${role} role at ${company}. Return ONLY the JSON array, no other text.`;
 
     try {
-        const result = await model.generateContent(prompt);
-        const response = await result.response;
-        const text = response.text();
+        console.log(`🤖 Generating ${role}-specific questions for ${company}...`);
+        const response = await generateWithGemini(prompt);
         
-        const jsonMatch = text.match(/\[[\s\S]*\]/);
-        if (jsonMatch) {
-            const parsed = JSON.parse(jsonMatch[0]);
-            if (Array.isArray(parsed) && parsed.length > 0) {
-                return parsed;
-            }
+        // Extract JSON from response
+        const jsonMatch = response.match(/\[[\s\S]*\]/);
+        if (!jsonMatch) {
+            console.warn('⚠️ No JSON found in AI response, using fallback');
+            return getRoleSpecificFallback(role, company);
         }
-        
-        return getFallbackQuestions(jobRole);
+
+        try {
+            const questions = JSON.parse(jsonMatch[0]);
+            
+            // Validate the response
+            if (!Array.isArray(questions) || questions.length < 8) {
+                console.warn('⚠️ Invalid questions array length, using fallback');
+                return getRoleSpecificFallback(role, company);
+            }
+
+            // Validate each question has required fields
+            const validQuestions = questions.filter(q => 
+                q.question && 
+                q.answer && 
+                typeof q.question === 'string' && 
+                typeof q.answer === 'string' &&
+                q.question.length > 10 &&
+                q.answer.length > 20
+            );
+
+            if (validQuestions.length >= 8) {
+                console.log(`✅ Generated ${validQuestions.length} valid questions for ${role}`);
+                // Return exactly 10 questions
+                while (validQuestions.length < 10) {
+                    validQuestions.push({
+                        question: `What's your experience with ${role} technologies?`,
+                        answer: `I have extensive experience with ${role} technologies including...`
+                    });
+                }
+                return validQuestions.slice(0, 10);
+            }
+
+            console.warn('⚠️ Questions failed validation, using fallback');
+            return getRoleSpecificFallback(role, company);
+
+        } catch (parseError) {
+            console.error('❌ JSON Parse Error:', parseError);
+            return getRoleSpecificFallback(role, company);
+        }
+
     } catch (error) {
-        console.error('AI QA Error:', error);
-        return getFallbackQuestions(jobRole);
+        console.error('❌ AI Generation Error:', error.message);
+        return getRoleSpecificFallback(role, company);
     }
 }
 
-function getFallbackQuestions(jobRole) {
+// Role-specific fallback questions (only used if AI fails)
+function getRoleSpecificFallback(jobRole, companyName) {
     const role = jobRole.toLowerCase();
+    const company = companyName || 'our company';
+    
+    // Generic fallback for any role
+    const genericQuestions = [
+        {
+            question: `What experience do you have with ${jobRole}?`,
+            answer: `I have extensive experience in ${jobRole}, having worked on multiple projects that required ${jobRole} expertise. My background includes both theoretical knowledge and practical implementation.`
+        },
+        {
+            question: `How do you stay updated with the latest ${jobRole} trends?`,
+            answer: `I regularly follow industry blogs, attend webinars, and participate in professional communities. I also take online courses to keep my ${jobRole} skills current.`
+        },
+        {
+            question: `Describe a challenging ${jobRole} project you worked on.`,
+            answer: `I worked on a complex ${jobRole} project where I had to [specific challenge]. I overcame this by [specific solution], resulting in [positive outcome].`
+        },
+        {
+            question: `What tools and technologies do you use in ${jobRole}?`,
+            answer: `I use industry-standard tools including [list tools]. I'm also proficient in [additional technologies] that complement my ${jobRole} work.`
+        },
+        {
+            question: `How do you handle tight deadlines in ${jobRole} projects?`,
+            answer: `I prioritize tasks effectively, communicate clearly with stakeholders, and break down large projects into manageable chunks to meet deadlines.`
+        },
+        {
+            question: `What's your approach to problem-solving in ${jobRole}?`,
+            answer: `I follow a systematic approach: analyze the problem, research possible solutions, implement the best one, and test thoroughly before deployment.`
+        },
+        {
+            question: `How do you collaborate with team members in ${jobRole} projects?`,
+            answer: `I believe in open communication, regular updates, and collaborative problem-solving. I use tools like Slack, Jira, and GitHub for effective teamwork.`
+        },
+        {
+            question: `What's your biggest achievement in ${jobRole}?`,
+            answer: `My biggest achievement was [specific achievement] that resulted in [quantifiable outcome] and was recognized by [management/clients].`
+        },
+        {
+            question: `How do you handle feedback and criticism in your ${jobRole} work?`,
+            answer: `I welcome constructive feedback as an opportunity to grow. I always take time to understand the feedback and implement improvements in my work.`
+        },
+        {
+            question: `Why do you want to work at ${company} as a ${jobRole}?`,
+            answer: `I'm impressed by ${company}'s reputation and culture. I believe my ${jobRole} skills would allow me to contribute meaningfully to your team's success.`
+        }
+    ];
+
+    // Return 10 questions with role-specific customization
+    return genericQuestions.map(q => ({
+        question: q.question,
+        answer: q.answer.replace(/\[.*?\]/g, match => {
+            // Replace placeholders with role-specific content
+            if (match.includes('specific challenge')) {
+                return `a ${jobRole} challenge requiring innovative solutions`;
+            } else if (match.includes('specific solution')) {
+                return `implementing best practices and leveraging my ${jobRole} expertise`;
+            } else if (match.includes('positive outcome')) {
+                return `delivering the project on time and exceeding expectations`;
+            } else if (match.includes('list tools')) {
+                return `${jobRole} tools like [specific tools for this role]`;
+            } else if (match.includes('additional technologies')) {
+                return `complementary technologies`;
+            } else if (match.includes('specific achievement')) {
+                return `successfully delivering a ${jobRole} project that saved time and resources`;
+            } else if (match.includes('quantifiable outcome')) {
+                return `measurable improvements in efficiency and quality`;
+            } else if (match.includes('management/clients')) {
+                return `my team and clients`;
+            }
+            return match;
+        })
+    }));
+}
+
+// Generic fallback for when no job role is provided
+function getGenericFallbackQuestions() {
+    return [
+        {
+            question: "Tell me about yourself and your professional background?",
+            answer: "I'm a dedicated professional with a strong background in my field. I'm passionate about continuous learning and delivering high-quality work."
+        },
+        {
+            question: "What are your greatest professional strengths?",
+            answer: "My key strengths include problem-solving, adaptability, teamwork, and attention to detail. I'm also a quick learner and effective communicator."
+        },
+        {
+            question: "How do you handle challenging situations at work?",
+            answer: "I approach challenges with a positive mindset, break them down into manageable parts, and seek collaboration when needed to find solutions."
+        },
+        {
+            question: "Where do you see yourself in 5 years?",
+            answer: "I aim to grow professionally, take on more responsibilities, and become an expert in my field while contributing to organizational success."
+        },
+        {
+            question: "Why are you interested in this position?",
+            answer: "I'm excited about this opportunity because it aligns with my skills and career goals. I'm eager to contribute and learn from experienced professionals."
+        },
+        {
+            question: "How do you prioritize your work?",
+            answer: "I use a combination of urgency-importance matrix, daily planning, and regular communication with stakeholders to prioritize effectively."
+        },
+        {
+            question: "Tell me about a time you failed and what you learned?",
+            answer: "I faced a challenging project where I initially struggled. I learned the importance of better planning and seeking feedback early in the process."
+        },
+        {
+            question: "How do you work in a team environment?",
+            answer: "I value collaboration, open communication, and mutual respect. I believe in contributing my best while supporting team members to achieve common goals."
+        },
+        {
+            question: "What motivates you professionally?",
+            answer: "I'm motivated by solving challenging problems, continuous learning, and seeing the impact of my work on users and the organization."
+        },
+        {
+            question: "Do you have any questions for us?",
+            answer: "I'd love to learn more about the team culture, growth opportunities, and how success is measured in this role."
+        }
+    ];
+}
+
+function getFallbackQuestions(jobRole) {
+    const role = (jobRole || '').toLowerCase();
     let questions = [];
     
     if (role.includes('frontend') || role.includes('react')) {
@@ -182,13 +413,16 @@ function getFallbackQuestions(jobRole) {
 }
 
 async function generateAIReminder(interview, daysLeft, status) {
+    const dateValue = getInterviewDate(interview);
+    const roleValue = getJobRole(interview);
+
     const prompt = `
         You are an AI Career Assistant. Create a professional, encouraging interview reminder.
         
         Interview Details:
         - Company: ${interview.companyName}
-        - Role: ${interview.jobRole || 'Not specified'}
-        - Interview Date: ${interview.interviewDate || 'Not specified'}
+        - Role: ${roleValue || 'Not specified'}
+        - Interview Date: ${dateValue || 'Not specified'}
         - Interview Time: ${interview.interviewTime || 'Not specified'}
         - Days Left: ${daysLeft} days
         
@@ -202,11 +436,9 @@ async function generateAIReminder(interview, daysLeft, status) {
     `;
 
     try {
-        const result = await model.generateContent(prompt);
-        const response = await result.response;
-        return response.text();
+        return await generateWithGemini(prompt);
     } catch (error) {
-        console.error('AI Error:', error);
+        console.error('AI Reminder Error:', error.message);
         return `📢 Interview Reminder for ${interview.companyName}
         
         ⏰ ${daysLeft} days remaining until your interview.
@@ -223,22 +455,32 @@ async function generateAIReminder(interview, daysLeft, status) {
 
 async function sendDailyReminder(interview) {
     try {
-        const { daysLeft, status } = await analyzeInterviewDate(interview.interviewDate);
+        const dateValue = getInterviewDate(interview);
+        const roleValue = getJobRole(interview);
+
+        if (!dateValue) {
+            console.log(`⚠️ No interview date found for ${interview.companyName}, skipping reminder`);
+            return false;
+        }
+
+        const { daysLeft, status } = await analyzeInterviewDate(dateValue);
         
         if (daysLeft < 0 || interview.interviewCompleted) {
-            return;
+            return false;
         }
 
         const aiMessage = await generateAIReminder(interview, daysLeft, status);
         const userName = interview.userEmail?.split('@')[0] || 'User';
+        const hoursLeftLabel = getHoursLeftLabel(dateValue, interview.interviewTime);
+        const isFinalReminder = daysLeft === 0;
         
         let qaHtml = '';
-        if (interview.jobRole) {
-            const qaData = await generateInterviewQA(interview.jobRole, interview.companyName);
+        if (roleValue) {
+            const qaData = await generateInterviewQA(roleValue, interview.companyName);
             if (qaData && qaData.length > 0) {
                 qaHtml = `
                     <div style="background: #f0fdf4; padding: 20px; border-radius: 12px; margin: 20px 0; border-left: 4px solid #22c55e;">
-                        <h3 style="color: #166534; margin: 0 0 15px 0;">🎯 Top Interview Questions & Answers for ${interview.jobRole}</h3>
+                        <h3 style="color: #166534; margin: 0 0 15px 0;">🎯 Top Interview Questions & Answers for ${roleValue}</h3>
                         ${qaData.map((item, index) => `
                             <div style="background: white; padding: 12px 15px; border-radius: 8px; margin-bottom: 10px; border: 1px solid #e5e7eb;">
                                 <p style="font-weight: bold; color: #1e293b; margin: 0 0 5px 0;">Q${index + 1}: ${item.question}</p>
@@ -289,10 +531,18 @@ async function sendDailyReminder(interview) {
 
                         <div class="details">
                             <p><strong>🏢 Company:</strong> ${interview.companyName}</p>
-                            ${interview.jobRole ? `<p><strong>🎯 Role:</strong> ${interview.jobRole}</p>` : ''}
-                            <p><strong>📅 Date:</strong> ${interview.interviewDate || 'Not specified'}</p>
-                            <p><strong>⏰ Time:</strong> ${interview.interviewTime || 'Not specified'}</p>
+                            ${roleValue ? `<p><strong>🎯 Role:</strong> ${roleValue}</p>` : ''}
+                            <p><strong>📅 Date:</strong> ${dateValue || 'Not specified'}</p>
+                            <p><strong>⏰ Time:</strong> ${interview.interviewTime || 'Not specified'}${hoursLeftLabel ? ` <span style="color:#4f46e5;">(~${hoursLeftLabel}, Bangladesh Time)</span>` : ''}</p>
                         </div>
+
+                        ${isFinalReminder ? `
+                        <div style="text-align: center; padding: 10px; background: #fef2f2; border: 1px solid #fecaca; border-radius: 10px; margin: 15px 0;">
+                            <p style="color: #dc2626; font-weight: bold; margin: 0; font-size: 13px;">
+                                🏁 This is your final reminder before the interview — good luck!
+                            </p>
+                        </div>
+                        ` : ''}
 
                         <div class="message">
                             <strong>🤖 AI Daily Tip:</strong>
@@ -329,11 +579,11 @@ async function sendDailyReminder(interview) {
         await transporter.sendMail({
             from: `"CareerTrack AI" <${process.env.EMAIL_USER}>`,
             to: interview.userEmail,
-            subject: `📚 Day ${daysLeft} - ${interview.companyName} Interview Prep (${interview.jobRole})`,
+            subject: `📚 Day ${daysLeft} - ${interview.companyName} Interview Prep (${roleValue || 'Interview'})`,
             html: html
         });
 
-        console.log(`✅ Daily reminder sent to ${interview.userEmail}`);
+        console.log(`✅ Reminder email sent to ${interview.userEmail}`);
         return true;
     } catch (error) {
         console.error(`❌ Failed to send email:`, error);
@@ -389,17 +639,15 @@ async function analyzeResumeWithAI(resumeText, jobRole) {
     `;
 
     try {
-        const result = await model.generateContent(prompt);
-        const response = await result.response;
-        const text = response.text();
-        
+        const text = await generateWithGemini(prompt);
+
         const jsonMatch = text.match(/\{[\s\S]*\}/);
         if (jsonMatch) {
             return JSON.parse(jsonMatch[0]);
         }
         return getFallbackResumeAnalysis();
     } catch (error) {
-        console.error('AI Resume Analysis Error:', error);
+        console.error('AI Resume Analysis Error:', error.message);
         return getFallbackResumeAnalysis();
     }
 }
@@ -530,6 +778,34 @@ app.post("/api/resume/analyze", async (req, res) => {
         res.status(500).json({ error: 'Failed to analyze resume' });
     }
 });
+// New endpoint for generating questions on-demand
+app.post("/api/generate-questions", async (req, res) => {
+    try {
+        const { jobRole, companyName } = req.body;
+        
+        if (!jobRole) {
+            return res.status(400).json({ 
+                success: false, 
+                error: 'Job role is required' 
+            });
+        }
+
+        const questions = await generateInterviewQA(jobRole, companyName);
+        
+        res.json({
+            success: true,
+            questions: questions,
+            role: jobRole,
+            company: companyName
+        });
+    } catch (error) {
+        console.error('Error generating questions:', error);
+        res.status(500).json({ 
+            success: false, 
+            error: 'Failed to generate interview questions' 
+        });
+    }
+});
 
 app.get("/api/resume/:id", async (req, res) => {
     try {
@@ -560,43 +836,79 @@ app.get("/api/resumes/:email", async (req, res) => {
 
 // ==================== CRON JOBS ====================
 
-cron.schedule('0 9,12,15 * * *', async () => {
-    console.log('🔍 Checking for active interviews...');
+// TEMPORARY TEST SCHEDULE — runs every 15 minutes so you can quickly verify
+// that the "2 reminders/day once daysLeft <= 1" logic actually fires twice.
+// Once you're confident it works, delete this block and un-comment the
+// production schedule below it.
+cron.schedule('*/15 * * * *', async () => {
+    console.log('🧪 [TEST MODE] Reminder check (every 15 min)...');
     await sendDailyRemindersToAll();
 });
 
-cron.schedule('0 7 * * *', async () => {
-    console.log('🌅 Early morning interview check...');
-    await sendDailyRemindersToAll();
-});
+// PRODUCTION SCHEDULE — restore this (and remove the test block above)
+// once you're done testing:
+//
+// cron.schedule('0 9,12,15 * * *', async () => {
+//     console.log('🔍 Checking for active interviews...');
+//     await sendDailyRemindersToAll();
+// });
+//
+// cron.schedule('0 7 * * *', async () => {
+//     console.log('🌅 Early morning interview check...');
+//     await sendDailyRemindersToAll();
+// });
 
+// Runs up to 4 times a day (7, 9, 12, 15). For each interview still within
+// the 4-day reminder window, this sends 1 email/day normally, or 2 emails/day
+// once daysLeft <= 1 — using remindersSentToday + lastReminderDate as a quota
+// that resets automatically whenever the date changes.
 async function sendDailyRemindersToAll() {
     try {
-        const today = new Date().toISOString().split('T')[0];
-        
+        const todayStr = new Date().toISOString().split('T')[0];
+
         const interviews = await applicationsCollection.find({
             status: 'Interview',
-            interviewCompleted: { $ne: true },
-            interviewDate: { $gte: today }
+            interviewCompleted: { $ne: true }
         }).toArray();
 
-        console.log(`📧 Found ${interviews.length} active interviews for daily reminder`);
+        console.log(`🔍 Found ${interviews.length} interview-status applications to evaluate`);
 
         for (const interview of interviews) {
-            const lastSent = interview.lastReminderSent;
-            const todayStr = new Date().toISOString().split('T')[0];
-            
-            if (!lastSent || !lastSent.includes(todayStr)) {
-                await sendDailyReminder(interview);
-                
-                await applicationsCollection.updateOne(
-                    { _id: interview._id },
-                    { 
-                        $inc: { reminderCount: 1 },
-                        $set: { lastReminderSent: new Date().toISOString() }
-                    }
-                );
+            const dateValue = getInterviewDate(interview);
+            if (!dateValue) {
+                console.log(`⚠️ Skipping ${interview.companyName} — no interview/app date on record`);
+                continue;
             }
+
+            const { daysLeft } = await analyzeInterviewDate(dateValue);
+
+            if (daysLeft < 0 || daysLeft > 4) {
+                continue;
+            }
+
+            const targetCount = daysLeft <= 1 ? 2 : 1;
+            const sentToday = interview.lastReminderDate === todayStr ? (interview.remindersSentToday || 0) : 0;
+
+            if (sentToday >= targetCount) {
+                continue;
+            }
+
+            const sent = await sendDailyReminder(interview);
+            if (!sent) continue;
+
+            await applicationsCollection.updateOne(
+                { _id: interview._id },
+                {
+                    $inc: { reminderCount: 1 },
+                    $set: {
+                        lastReminderSent: new Date().toISOString(),
+                        lastReminderDate: todayStr,
+                        remindersSentToday: sentToday + 1
+                    }
+                }
+            );
+
+            console.log(`✅ Reminder ${sentToday + 1}/${targetCount} sent to ${interview.userEmail} for ${interview.companyName}`);
         }
     } catch (error) {
         console.error('Error in sendDailyRemindersToAll:', error);
@@ -612,19 +924,32 @@ app.post("/application", async (req, res) => {
         const result = await applicationsCollection.insertOne({
             ...data,
             reminderCount: 0,
+            remindersSentToday: 0,
+            lastReminderDate: null,
             interviewCompleted: false,
             createdAt: new Date().toISOString()
         });
-        
-        if (data.interviewDate) {
-            const { daysLeft, status } = await analyzeInterviewDate(data.interviewDate);
-            if (daysLeft >= 0) {
+
+        const dateValue = data.interviewDate || data.appDate;
+
+        if (data.status === 'Interview' && dateValue) {
+            const { daysLeft } = await analyzeInterviewDate(dateValue);
+            if (daysLeft >= 0 && daysLeft <= 4) {
                 setTimeout(async () => {
-                    await sendDailyReminder(data);
-                    await applicationsCollection.updateOne(
-                        { _id: result.insertedId },
-                        { $set: { lastReminderSent: new Date().toISOString() } }
-                    );
+                    const sent = await sendDailyReminder({ ...data, _id: result.insertedId });
+                    if (sent) {
+                        const todayStr = new Date().toISOString().split('T')[0];
+                        await applicationsCollection.updateOne(
+                            { _id: result.insertedId },
+                            {
+                                $set: {
+                                    lastReminderSent: new Date().toISOString(),
+                                    lastReminderDate: todayStr
+                                },
+                                $inc: { remindersSentToday: 1, reminderCount: 1 }
+                            }
+                        );
+                    }
                 }, 2000);
             }
         }
@@ -667,10 +992,50 @@ app.patch("/application/:id", async (req, res) => {
         const id = req.params.id;
         const updatedData = req.body;
         const query = { _id: new ObjectId(id) };
-        const updateDoc = { $set: updatedData };
+
+        const existing = await applicationsCollection.findOne(query);
+        if (!existing) {
+            return res.status(404).json({ error: 'Application not found' });
+        }
+
+        const dateChanged =
+            (updatedData.interviewDate && updatedData.interviewDate !== existing.interviewDate) ||
+            (updatedData.appDate && updatedData.appDate !== existing.appDate);
+        const becameInterview = updatedData.status === 'Interview' && existing.status !== 'Interview';
+
+        const updateDoc = { $set: { ...updatedData } };
+        if (dateChanged || becameInterview) {
+            updateDoc.$set.remindersSentToday = 0;
+            updateDoc.$set.lastReminderDate = null;
+        }
+
         const result = await applicationsCollection.updateOne(query, updateDoc);
+
+        const merged = { ...existing, ...updatedData };
+        const dateValue = getInterviewDate(merged);
+
+        if (merged.status === 'Interview' && dateValue && (dateChanged || becameInterview)) {
+            const { daysLeft } = await analyzeInterviewDate(dateValue);
+            if (daysLeft >= 0 && daysLeft <= 4) {
+                setTimeout(async () => {
+                    const sent = await sendDailyReminder({ ...merged, _id: existing._id });
+                    if (sent) {
+                        const todayStr = new Date().toISOString().split('T')[0];
+                        await applicationsCollection.updateOne(
+                            { _id: existing._id },
+                            {
+                                $set: { lastReminderSent: new Date().toISOString(), lastReminderDate: todayStr },
+                                $inc: { remindersSentToday: 1, reminderCount: 1 }
+                            }
+                        );
+                    }
+                }, 2000);
+            }
+        }
+
         res.json(result);
     } catch (error) {
+        console.error('Error updating application:', error);
         res.status(500).json({ error: 'Failed to update application' });
     }
 });
