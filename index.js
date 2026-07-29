@@ -68,6 +68,7 @@ const client = new MongoClient(uri, {
 let applicationsCollection;
 let resumesCollection;
 let learningPlansCollection;
+let coverLettersCollection;
 
 // ==================== DATABASE CONNECTION ====================
 async function run() {
@@ -79,11 +80,13 @@ async function run() {
         applicationsCollection = client.db("careerTrackLiteDB").collection("addapplication");
         resumesCollection = client.db("careerTrackLiteDB").collection("resumes");
         learningPlansCollection = client.db("careerTrackLiteDB").collection("learningplans");
-        
+        coverLettersCollection = client.db("careerTrackLiteDB").collection("coverletters"); // 👈 এইটা যোগ করো
+
         console.log("📁 Collections ready:");
         console.log("  - applications: ✅");
         console.log("  - resumes: ✅");
         console.log("  - learningPlans: ✅");
+        console.log("  - coverLetters: ✅"); 
     } catch (error) {
         console.error("❌ MongoDB Connection Error:", error);
     }
@@ -106,7 +109,7 @@ const transporter = nodemailer.createTransport({
 });
 
 const genAI = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-const GEMINI_MODEL = 'gemini-2.5-flash';
+const GEMINI_MODEL =  'gemini-2.0-flash';
 
 async function generateWithGemini(prompt) {
     const response = await genAI.models.generateContent({
@@ -400,128 +403,7 @@ function getFallbackQuestions(jobRole) {
     return questions;
 }
 
-// ==================== AI LEARNING PLAN FUNCTIONS ====================
-async function generateDailyLesson(jobRole, day, totalDays) {
-    const prompt = `
-You are an expert career coach and technical trainer. Create a daily learning lesson for a "${jobRole}" professional.
 
-Day ${day} of ${totalDays} days learning plan.
-
-Create a comprehensive daily lesson with:
-
-1. **Lesson Title**: Catchy and professional title
-2. **Learning Objectives**: 3-5 specific objectives for today
-3. **Main Topic**: Detailed explanation of today's topic (200-300 words)
-4. **Key Concepts**: 5-7 bullet points of key takeaways
-5. **Practical Exercise**: A hands-on task to practice
-6. **Resources**: 3-5 recommended resources (articles, videos, documentation)
-7. **Quiz**: 3 multiple choice questions with answers
-8. **Daily Challenge**: A challenging task to push skills
-
-Make it specific to ${jobRole} role. Content should be practical, actionable, and career-focused.
-
-Return ONLY a JSON object with this structure:
-{
-    "title": "Lesson title",
-    "objectives": ["objective1", "objective2", ...],
-    "mainTopic": "Detailed explanation...",
-    "keyConcepts": ["concept1", "concept2", ...],
-    "practicalExercise": "Exercise description...",
-    "resources": ["Resource 1", "Resource 2", ...],
-    "quiz": [
-        {"question": "Q1?", "options": ["A", "B", "C", "D"], "answer": 0},
-        {"question": "Q2?", "options": ["A", "B", "C", "D"], "answer": 1}
-    ],
-    "dailyChallenge": "Challenge description..."
-}`;
-
-    try {
-        console.log(`🤖 Generating Day ${day} lesson for ${jobRole}...`);
-        const response = await generateWithGemini(prompt);
-        
-        const jsonMatch = response.match(/\{[\s\S]*\}/);
-        if (jsonMatch) {
-            return JSON.parse(jsonMatch[0]);
-        }
-        return getFallbackLesson(day, jobRole);
-    } catch (error) {
-        console.error('AI Lesson Error:', error.message);
-        return getFallbackLesson(day, jobRole);
-    }
-}
-
-function getFallbackLesson(day, jobRole) {
-    return {
-        title: `Day ${day}: Mastering ${jobRole} Fundamentals`,
-        objectives: [
-            `Understand core ${jobRole} concepts`,
-            `Learn practical ${jobRole} techniques`,
-            `Apply knowledge to real-world scenarios`
-        ],
-        mainTopic: `Today we'll explore essential ${jobRole} skills and best practices...`,
-        keyConcepts: [
-            `Core ${jobRole} principles`,
-            `Best practices and patterns`,
-            `Common tools and technologies`
-        ],
-        practicalExercise: `Practice implementing a ${jobRole} feature...`,
-        resources: [
-            `Official ${jobRole} documentation`,
-            `Online course on ${jobRole}`,
-            `Community forums and discussions`
-        ],
-        quiz: [
-            {
-                question: `What is the most important skill for ${jobRole}?`,
-                options: ['Technical skills', 'Communication', 'Problem-solving', 'All of the above'],
-                answer: 3
-            }
-        ],
-        dailyChallenge: `Build a small project using ${jobRole} skills...`
-    };
-}
-
-// ==================== AI REMINDER FUNCTIONS ====================
-async function generateAIReminder(interview, daysLeft, status) {
-    const dateValue = getInterviewDate(interview);
-    const roleValue = getJobRole(interview);
-
-    const prompt = `
-        You are an AI Career Assistant. Create a professional, encouraging interview reminder.
-        
-        Interview Details:
-        - Company: ${interview.companyName}
-        - Role: ${roleValue || 'Not specified'}
-        - Interview Date: ${dateValue || 'Not specified'}
-        - Interview Time: ${interview.interviewTime || 'Not specified'}
-        - Days Left: ${daysLeft} days
-        
-        Create a personalized reminder that includes:
-        1. A warm, professional greeting
-        2. Countdown
-        3. Specific preparation tips
-        4. Motivational closing
-        
-        Keep it concise but comprehensive. Format as plain text with clear sections.
-    `;
-
-    try {
-        return await generateWithGemini(prompt);
-    } catch (error) {
-        console.error('AI Reminder Error:', error.message);
-        return `📢 Interview Reminder for ${interview.companyName}
-        
-        ⏰ ${daysLeft} days remaining until your interview.
-        
-        📋 Quick Tips:
-        • Research ${interview.companyName} thoroughly
-        • Review your resume and key achievements
-        • Practice common interview questions
-        • Test your tech setup
-        
-        💪 You've got this! Good luck!`;
-    }
-}
 
 async function sendDailyReminder(interview) {
     try {
@@ -661,6 +543,8 @@ async function sendDailyReminder(interview) {
     }
 }
 
+
+
 // ==================== AI RESUME REVIEW FUNCTIONS ====================
 async function analyzeResumeWithAI(resumeText, jobRole) {
     const prompt = `
@@ -755,6 +639,134 @@ function getFallbackResumeAnalysis() {
         recommendation: "A solid resume with room for improvement. Focus on adding measurable achievements and relevant keywords."
     };
 }
+// ==================== AI COVER LETTER FUNCTIONS ====================
+async function generateCoverLetterAI(data) {
+    const {
+        name, email, phone, location,
+        companyName, jobTitle, jobPostUrl, jobLocation,
+        education, skills, experience, projects, github, portfolio, linkedin,
+        whyJob, whyHire, tone, jobDescription
+    } = data;
+
+    const selectedTone = tone || 'professional';
+    const toneMap = {
+        professional: 'professional and polished',
+        friendly: 'warm, friendly, and approachable',
+        confident: 'confident, bold, and persuasive'
+    };
+    const toneDescription = toneMap[selectedTone] || toneMap.professional;
+
+    const prompt = `
+You are an expert career coach and professional cover letter writer.
+
+Write a ${toneDescription} cover letter for the following job application. Make it feel genuinely human-written, specific to this candidate and role — not generic or templated.
+
+CANDIDATE
+- Name: ${name || 'the candidate'}
+- Email: ${email || 'not provided'}
+- Phone: ${phone || 'not provided'}
+- Location: ${location || 'not provided'}
+
+TARGET ROLE
+- Job Title: ${jobTitle}
+- Company: ${companyName}
+- Job Location: ${jobLocation || 'not provided'}
+
+CANDIDATE BACKGROUND
+- Education: ${education || 'not provided'}
+- Skills: ${skills || 'not provided'}
+- Experience: ${experience || 'not provided'}
+- Projects/Portfolio highlights: ${projects || 'not provided'}
+- GitHub: ${github || 'not provided'}
+- Portfolio website: ${portfolio || 'not provided'}
+- LinkedIn: ${linkedin || 'not provided'}
+
+CANDIDATE'S OWN WORDS (weave these naturally into the letter, don't quote verbatim)
+- Why they want this job: ${whyJob || 'not provided'}
+- Why the company should hire them: ${whyHire || 'not provided'}
+
+JOB DESCRIPTION (use this to tailor the letter to what the employer is actually looking for)
+${jobDescription || 'Not provided'}
+
+REQUIREMENTS
+- Tone must be ${toneDescription} throughout.
+- Structure: engaging opening naming the role and company, 2 body paragraphs connecting the candidate's education/skills/experience/projects to what the job needs, and a confident closing with a call to action.
+- Weave in the candidate's skills, projects, and background naturally — don't just list them.
+- Address it "Dear Hiring Manager," unless a specific name is given.
+- NEVER use placeholder brackets like [Your Name] or [Company Name] — use the actual details given, or phrase generically if something is missing.
+- Keep it 280-380 words.
+- Do NOT include a header, date, or signature block with contact details — just the letter body starting with the salutation and ending with "Sincerely," followed by the candidate's name.
+
+Return ONLY the cover letter text. No JSON, no markdown, no extra commentary.
+`;
+
+    try {
+        const text = await generateWithGemini(prompt);
+        if (!text || typeof text !== 'string' || text.trim().length === 0) {
+            console.warn('⚠️ Empty AI response, using fallback cover letter');
+            return getFallbackCoverLetter(data);
+        }
+        return text.trim();
+    } catch (error) {
+        console.error('❌ Cover Letter AI Error:', error.message);
+        return getFallbackCoverLetter(data);
+    }
+}
+
+function getFallbackCoverLetter(data) {
+    const {
+        name, jobTitle, companyName, education, skills,
+        experience, projects, github, portfolio, linkedin, whyJob, whyHire
+    } = data;
+
+    const applicant = name || 'the applicant';
+    const skillsLine = skills ? `with hands-on skills in ${skills}` : 'with a strong technical foundation';
+    const eduLine = education ? `a background in ${education}` : 'a relevant academic background';
+    const expLine = experience ? ` My experience includes ${experience}.` : '';
+    const projLine = projects ? ` I have also worked on projects such as ${projects}, which reflect my practical approach to problem-solving.` : '';
+    const whyJobLine = whyJob ? ` ${whyJob}` : '';
+    const whyHireLine = whyHire ? ` ${whyHire}` : '';
+    const links = [github, portfolio, linkedin].filter(Boolean).join(', ');
+    const linksLine = links ? ` You can find more about my work here: ${links}.` : '';
+
+    return `Dear Hiring Manager,
+
+I am writing to express my interest in the ${jobTitle} position at ${companyName}. With ${eduLine} and ${skillsLine}, I am confident I can contribute meaningfully to your team.${expLine}${projLine}${whyJobLine}
+
+I am particularly drawn to ${companyName} because of its reputation and the opportunity to grow alongside a talented team while contributing my skills to real, impactful work.${whyHireLine}${linksLine}
+
+I would welcome the opportunity to discuss how my background aligns with your needs. Thank you for considering my application — I look forward to the possibility of contributing to ${companyName}.
+
+Sincerely,
+${applicant}`;
+}
+
+
+
+const imageStorage = multer.diskStorage({
+    destination: function (req, file, cb) {
+        cb(null, uploadDir);
+    },
+    filename: function (req, file, cb) {
+        const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
+        cb(null, 'photo-' + uniqueSuffix + path.extname(file.originalname));
+    }
+});
+
+const imageFileFilter = (req, file, cb) => {
+    const allowedImageTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/jpg'];
+    if (allowedImageTypes.includes(file.mimetype)) {
+        cb(null, true);
+    } else {
+        cb(new Error('Only JPG, PNG, and WEBP images are allowed'), false);
+    }
+};
+
+const uploadImage = multer({
+    storage: imageStorage,
+    limits: { fileSize: 3 * 1024 * 1024 },
+    fileFilter: imageFileFilter
+});
 
 // ==================== API ROUTES ====================
 
@@ -920,6 +932,538 @@ app.delete("/api/resume/:id", async (req, res) => {
     }
 });
 
+// ---------- 1. CREATE New Learning Plan ----------
+app.post('/api/learning-plan/create', async (req, res) => {
+    try {
+        const { userEmail, jobRole, totalDays } = req.body;
+        
+        if (!userEmail || !jobRole) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'userEmail and jobRole are required' 
+            });
+        }
+
+        // Check if there's already an active plan for this user/role
+        const existingPlan = await learningPlansCollection.findOne({ 
+            userEmail, 
+            jobRole, 
+            isActive: true 
+        });
+        
+        if (existingPlan) {
+            return res.json({ 
+                success: true, 
+                data: existingPlan,
+                message: 'Using existing active plan'
+            });
+        }
+
+        const days = Number(totalDays) || 7; // Default to 7 days if not specified
+
+        // Generate Day 1 lesson
+        console.log(`📚 Generating day 1 lesson for ${jobRole}...`);
+        const rawLesson = await generateDailyLesson(jobRole, 1, days);
+        const lesson1 = normalizeLessonForFrontend(rawLesson, 1);
+
+        // Create the plan document
+        const plan = {
+            userEmail,
+            jobRole,
+            totalDays: days,
+            currentDay: 1,
+            isActive: true,
+            lessons: [lesson1],
+            progress: {
+                completedDays: 0,
+                totalQuizzesPassed: 0,
+                averageScore: 0,
+                streak: 0,
+                lastActivity: new Date().toISOString()
+            },
+            startedAt: new Date().toISOString(),
+            lastUpdated: new Date().toISOString(),
+            createdAt: new Date()
+        };
+
+        const result = await learningPlansCollection.insertOne(plan);
+        plan._id = result.insertedId;
+
+        console.log(`✅ Learning plan created for ${userEmail} (${jobRole})`);
+        res.json({ 
+            success: true, 
+            data: plan,
+            message: 'Learning plan created successfully'
+        });
+
+    } catch (error) {
+        console.error('❌ Create Plan Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Failed to create learning plan',
+            error: error.message 
+        });
+    }
+});
+
+// ---------- 2. GET Today's Lesson ----------
+app.get('/api/learning-plan/today/:email', async (req, res) => {
+    try {
+        const { email } = req.params;
+        
+        // Find the most recent active plan for this user
+        const plan = await learningPlansCollection.findOne({ 
+            userEmail: email, 
+            isActive: true 
+        });
+
+        if (!plan) {
+            // Check if user has any plan at all (completed ones)
+            const anyPlan = await learningPlansCollection.findOne(
+                { userEmail: email },
+                { sort: { createdAt: -1 } }
+            );
+            
+            if (anyPlan) {
+                return res.json({ 
+                    success: true, 
+                    data: { plan: anyPlan, isComplete: true },
+                    message: 'Learning plan completed'
+                });
+            }
+            
+            return res.status(404).json({ 
+                success: false, 
+                message: 'No learning plan found for this user' 
+            });
+        }
+
+        // Check if current day's lesson exists
+        let currentLesson = plan.lessons.find(l => l.day === plan.currentDay);
+        
+        // If lesson doesn't exist, generate it
+        if (!currentLesson) {
+            console.log(`📚 Generating day ${plan.currentDay} lesson for ${plan.jobRole}...`);
+            const rawLesson = await generateDailyLesson(plan.jobRole, plan.currentDay, plan.totalDays);
+            currentLesson = normalizeLessonForFrontend(rawLesson, plan.currentDay);
+
+            // Add to database
+            await learningPlansCollection.updateOne(
+                { _id: plan._id },
+                { 
+                    $push: { lessons: currentLesson },
+                    $set: { lastUpdated: new Date().toISOString() }
+                }
+            );
+            
+            // Update the plan object
+            plan.lessons.push(currentLesson);
+        }
+
+        res.json({ 
+            success: true, 
+            data: { plan },
+            message: 'Today\'s lesson retrieved successfully'
+        });
+
+    } catch (error) {
+        console.error('❌ Fetch Today Plan Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Failed to fetch today\'s lesson',
+            error: error.message 
+        });
+    }
+});
+
+// ---------- 3. COMPLETE Lesson (Submit Quiz) ----------
+app.post('/api/learning-plan/complete-lesson', async (req, res) => {
+    try {
+        const { userEmail, lessonDay, quizAnswers, notes } = req.body;
+
+        if (!userEmail || lessonDay === undefined || !Array.isArray(quizAnswers)) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'userEmail, lessonDay, and quizAnswers are required' 
+            });
+        }
+
+        const plan = await learningPlansCollection.findOne({ 
+            userEmail, 
+            isActive: true 
+        });
+        
+        if (!plan) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Active learning plan not found' 
+            });
+        }
+
+        // Find the lesson
+        const lessonIndex = plan.lessons.findIndex(l => l.day === lessonDay);
+        if (lessonIndex === -1) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Lesson not found' 
+            });
+        }
+
+        const lesson = plan.lessons[lessonIndex];
+        const quiz = lesson.quiz || [];
+        
+        // Calculate score
+        let correctCount = 0;
+        const results = quiz.map((q, index) => {
+            const userAnswer = quizAnswers[index];
+            const isCorrect = userAnswer === q.answer;
+            if (isCorrect) correctCount++;
+            
+            return {
+                question: q.question,
+                selected: userAnswer !== undefined ? userAnswer : null,
+                correctIndex: q.answer,
+                isCorrect,
+                explanation: q.explanation || 'No explanation available'
+            };
+        });
+
+        const quizScore = quiz.length > 0 ? Math.round((correctCount / quiz.length) * 100) : 0;
+
+        // Update lesson
+        const updatedLessons = [...plan.lessons];
+        updatedLessons[lessonIndex] = {
+            ...lesson,
+            completed: true,
+            quizScore,
+            notes: notes || '',
+            completedAt: new Date().toISOString()
+        };
+
+        // Calculate progress
+        const completedDays = updatedLessons.filter(l => l.completed).length;
+        const scoredLessons = updatedLessons.filter(l => l.quizScore !== null);
+        const averageScore = scoredLessons.length > 0 
+            ? Math.round(scoredLessons.reduce((sum, l) => sum + l.quizScore, 0) / scoredLessons.length)
+            : 0;
+        
+        const passedQuizzes = scoredLessons.filter(l => l.quizScore >= 70).length;
+
+        // Check if plan is finished
+        const planFinished = completedDays >= plan.totalDays;
+
+        // Update the plan
+        const updateData = {
+            lessons: updatedLessons,
+            progress: {
+                completedDays,
+                totalQuizzesPassed: passedQuizzes,
+                averageScore,
+                streak: completedDays,
+                lastActivity: new Date().toISOString()
+            },
+            lastUpdated: new Date().toISOString()
+        };
+
+        if (planFinished) {
+            updateData.isActive = false;
+            updateData.completedAt = new Date().toISOString();
+        } else {
+            // Move to next day if not finished
+            const nextDay = lessonDay + 1;
+            updateData.currentDay = nextDay;
+        }
+
+        await learningPlansCollection.updateOne(
+            { _id: plan._id },
+            { $set: updateData }
+        );
+
+        // Prepare response with next lesson if available
+        let nextLesson = null;
+        if (!planFinished) {
+            const nextDay = lessonDay + 1;
+            // Check if next lesson already exists
+            let nextLessonData = updatedLessons.find(l => l.day === nextDay);
+            
+            if (!nextLessonData) {
+                // Generate next lesson
+                console.log(`📚 Pre-generating day ${nextDay} lesson for next session...`);
+                const rawNextLesson = await generateDailyLesson(plan.jobRole, nextDay, plan.totalDays);
+                nextLessonData = normalizeLessonForFrontend(rawNextLesson, nextDay);
+                
+                // Add to database (for next time)
+                await learningPlansCollection.updateOne(
+                    { _id: plan._id },
+                    { $push: { lessons: nextLessonData } }
+                );
+            }
+            
+            nextLesson = nextLessonData;
+        }
+
+        res.json({
+            success: true,
+            data: {
+                quizScore,
+                results,
+                planFinished,
+                progress: updateData.progress,
+                nextLesson
+            },
+            message: planFinished ? '🎉 All lessons completed!' : 'Lesson completed successfully'
+        });
+
+    } catch (error) {
+        console.error('❌ Complete Lesson Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Failed to complete lesson',
+            error: error.message 
+        });
+    }
+});
+
+// ---------- 4. MOVE to Next Lesson ----------
+app.post('/api/learning-plan/next-lesson', async (req, res) => {
+    try {
+        const { userEmail } = req.body;
+
+        if (!userEmail) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'userEmail is required' 
+            });
+        }
+
+        const plan = await learningPlansCollection.findOne({ 
+            userEmail, 
+            isActive: true 
+        });
+        
+        if (!plan) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Active learning plan not found' 
+            });
+        }
+
+        const nextDay = plan.currentDay + 1;
+        
+        if (nextDay > plan.totalDays) {
+            // Plan is complete
+            await learningPlansCollection.updateOne(
+                { _id: plan._id },
+                { 
+                    $set: { 
+                        isActive: false,
+                        completedAt: new Date().toISOString(),
+                        lastUpdated: new Date().toISOString()
+                    } 
+                }
+            );
+            
+            return res.json({ 
+                success: true, 
+                data: { finished: true },
+                message: '🎉 All lessons completed!' 
+            });
+        }
+
+        // Check if next lesson exists
+        let nextLesson = plan.lessons.find(l => l.day === nextDay);
+        
+        if (!nextLesson) {
+            // Generate next lesson
+            console.log(`📚 Generating day ${nextDay} lesson for ${plan.jobRole}...`);
+            const rawLesson = await generateDailyLesson(plan.jobRole, nextDay, plan.totalDays);
+            nextLesson = normalizeLessonForFrontend(rawLesson, nextDay);
+            
+            // Save to database
+            await learningPlansCollection.updateOne(
+                { _id: plan._id },
+                { 
+                    $push: { lessons: nextLesson },
+                    $set: { 
+                        currentDay: nextDay,
+                        lastUpdated: new Date().toISOString()
+                    }
+                }
+            );
+        } else {
+            // Just update the current day
+            await learningPlansCollection.updateOne(
+                { _id: plan._id },
+                { 
+                    $set: { 
+                        currentDay: nextDay,
+                        lastUpdated: new Date().toISOString()
+                    } 
+                }
+            );
+        }
+
+        res.json({ 
+            success: true, 
+            data: { 
+                currentDay: nextDay,
+                lesson: nextLesson 
+            },
+            message: 'Moved to next lesson'
+        });
+
+    } catch (error) {
+        console.error('❌ Next Lesson Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Failed to move to next lesson',
+            error: error.message 
+        });
+    }
+});
+
+// ===== COVER LETTER ROUTES =====
+app.post('/api/cover-letter/generate', async (req, res) => {
+    try {
+        const data = req.body;
+
+        if (!data.userEmail || !data.jobTitle || !data.companyName) {
+            return res.status(400).json({ success: false, message: 'userEmail, jobTitle and companyName are required' });
+        }
+
+        const content = await generateCoverLetterAI(data);
+
+        const doc = {
+            userEmail: data.userEmail,
+            name: data.name || '',
+            email: data.email || '',
+            phone: data.phone || '',
+            location: data.location || '',
+            photoUrl: data.photoUrl || '',
+
+            companyName: data.companyName,
+            jobTitle: data.jobTitle,
+            jobPostUrl: data.jobPostUrl || '',
+            jobLocation: data.jobLocation || '',
+
+            education: data.education || '',
+            skills: data.skills || '',
+            experience: data.experience || '',
+            projects: data.projects || '',
+            github: data.github || '',
+            portfolio: data.portfolio || '',
+            linkedin: data.linkedin || '',
+
+            whyJob: data.whyJob || '',
+            whyHire: data.whyHire || '',
+            tone: data.tone || 'professional',
+            jobDescription: data.jobDescription || '',
+
+            content,
+            edited: false,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+        };
+
+        const result = await coverLettersCollection.insertOne(doc);
+        doc._id = result.insertedId;
+
+        res.status(201).json({ success: true, data: doc });
+    } catch (error) {
+        console.error('❌ Cover Letter Generate Error:', error);
+        res.status(500).json({ success: false, message: 'Failed to generate cover letter' });
+    }
+});
+
+// Regenerate — same data, fresh AI output
+app.post('/api/cover-letter/:id/regenerate', async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { tone } = req.body; // allow changing tone on regenerate
+
+        const existing = await coverLettersCollection.findOne({ _id: new ObjectId(id) });
+        if (!existing) {
+            return res.status(404).json({ success: false, message: 'Cover letter not found' });
+        }
+
+        const dataForAI = { ...existing, tone: tone || existing.tone };
+        const content = await generateCoverLetterAI(dataForAI);
+
+        await coverLettersCollection.updateOne(
+            { _id: new ObjectId(id) },
+            { $set: { content, tone: dataForAI.tone, edited: false, updatedAt: new Date().toISOString() } }
+        );
+
+        res.json({ success: true, data: { content, tone: dataForAI.tone } });
+    } catch (error) {
+        console.error('❌ Regenerate Error:', error);
+        res.status(500).json({ success: false, message: 'Failed to regenerate cover letter' });
+    }
+});
+
+// Edit — save manually edited content
+app.patch('/api/cover-letter/:id', async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { content } = req.body;
+
+        if (!content || !content.trim()) {
+            return res.status(400).json({ success: false, message: 'Content is required' });
+        }
+
+        await coverLettersCollection.updateOne(
+            { _id: new ObjectId(id) },
+            { $set: { content: content.trim(), edited: true, updatedAt: new Date().toISOString() } }
+        );
+
+        res.json({ success: true, message: 'Cover letter updated' });
+    } catch (error) {
+        console.error('❌ Edit Error:', error);
+        res.status(500).json({ success: false, message: 'Failed to update cover letter' });
+    }
+});
+
+app.get('/api/cover-letters/:email', async (req, res) => {
+    try {
+        const { email } = req.params;
+        const letters = await coverLettersCollection.find({ userEmail: email }).sort({ createdAt: -1 }).toArray();
+        res.json({ success: true, data: letters });
+    } catch (error) {
+        console.error('Error fetching cover letters:', error);
+        res.status(500).json({ success: false, message: 'Failed to fetch cover letters' });
+    }
+});
+
+
+
+app.delete('/api/cover-letter/:id', async (req, res) => {
+    try {
+        const { id } = req.params;
+        const result = await coverLettersCollection.deleteOne({ _id: new ObjectId(id) });
+        if (result.deletedCount === 1) {
+            res.json({ success: true, message: 'Cover letter deleted' });
+        } else {
+            res.status(404).json({ success: false, message: 'Cover letter not found' });
+        }
+    } catch (error) {
+        console.error('Error deleting cover letter:', error);
+        res.status(500).json({ success: false, message: 'Failed to delete cover letter' });
+    }
+});
+
+app.post('/api/cover-letter/upload-photo', uploadImage.single('photo'), async (req, res) => {
+    try {
+        if (!req.file) {
+            return res.status(400).json({ success: false, message: 'No photo uploaded' });
+        }
+        const photoUrl = `${req.protocol}://${req.get('host')}/uploads/${req.file.filename}`;
+        res.json({ success: true, data: { photoUrl } });
+    } catch (error) {
+        console.error('Photo upload error:', error);
+        res.status(500).json({ success: false, message: 'Failed to upload photo' });
+    }
+});
+
 // ===== INTERVIEW QUESTIONS ROUTE =====
 app.post("/api/generate-questions", async (req, res) => {
     try {
@@ -949,301 +1493,7 @@ app.post("/api/generate-questions", async (req, res) => {
     }
 });
 
-// ===== LEARNING PLAN ROUTES =====
-app.post("/api/learning-plan/create", async (req, res) => {
-    try {
-        const { userEmail, jobRole, totalDays = 30 } = req.body;
-        
-        if (!userEmail || !jobRole) {
-            return res.status(400).json({ 
-                success: false, 
-                error: 'User email and job role are required' 
-            });
-        }
 
-        const existingPlan = await learningPlansCollection.findOne({ 
-            userEmail, 
-            jobRole,
-            isActive: true 
-        });
-
-        if (existingPlan) {
-            return res.json({ 
-                success: true, 
-                data: existingPlan,
-                message: 'Existing learning plan found' 
-            });
-        }
-
-        const day1Lesson = await generateDailyLesson(jobRole, 1, totalDays);
-
-        const plan = {
-            userEmail,
-            jobRole,
-            totalDays,
-            currentDay: 1,
-            isActive: true,
-            startedAt: new Date().toISOString(),
-            lastUpdated: new Date().toISOString(),
-            lessons: [
-                {
-                    day: 1,
-                    ...day1Lesson,
-                    completed: false,
-                    completedAt: null,
-                    quizScore: null,
-                    notes: ''
-                }
-            ],
-            progress: {
-                completedDays: 0,
-                totalQuizzesPassed: 0,
-                averageScore: 0,
-                streak: 0,
-                lastActivity: new Date().toISOString()
-            }
-        };
-
-        const result = await learningPlansCollection.insertOne(plan);
-        
-        res.status(201).json({
-            success: true,
-            data: { ...plan, _id: result.insertedId },
-            message: 'Learning plan created successfully!'
-        });
-    } catch (error) {
-        console.error('Error creating learning plan:', error);
-        res.status(500).json({ 
-            success: false, 
-            error: 'Failed to create learning plan' 
-        });
-    }
-});
-
-app.get("/api/learning-plan/today/:userEmail", async (req, res) => {
-    try {
-        const { userEmail } = req.params;
-        
-        const plan = await learningPlansCollection.findOne({ 
-            userEmail, 
-            isActive: true 
-        });
-
-        if (!plan) {
-            return res.status(404).json({ 
-                success: false, 
-                error: 'No active learning plan found' 
-            });
-        }
-
-        const today = new Date().toISOString().split('T')[0];
-        const lastUpdated = new Date(plan.lastUpdated).toISOString().split('T')[0];
-
-        if (today !== lastUpdated && plan.currentDay < plan.totalDays) {
-            const newDay = plan.currentDay + 1;
-            const newLesson = await generateDailyLesson(
-                plan.jobRole, 
-                newDay, 
-                plan.totalDays
-            );
-
-            plan.lessons.push({
-                day: newDay,
-                ...newLesson,
-                completed: false,
-                completedAt: null,
-                quizScore: null,
-                notes: ''
-            });
-
-            plan.currentDay = newDay;
-            plan.lastUpdated = new Date().toISOString();
-
-            await learningPlansCollection.updateOne(
-                { _id: plan._id },
-                { 
-                    $set: { 
-                        currentDay: newDay,
-                        lastUpdated: plan.lastUpdated,
-                        lessons: plan.lessons
-                    } 
-                }
-            );
-        }
-
-        const todayLesson = plan.lessons.find(l => l.day === plan.currentDay);
-        
-        res.json({
-            success: true,
-            data: {
-                plan: {
-                    ...plan,
-                    todayLesson,
-                    progress: plan.progress
-                }
-            }
-        });
-    } catch (error) {
-        console.error('Error fetching today\'s lesson:', error);
-        res.status(500).json({ 
-            success: false, 
-            error: 'Failed to fetch learning plan' 
-        });
-    }
-});
-
-app.post("/api/learning-plan/complete-lesson", async (req, res) => {
-    try {
-        const { userEmail, lessonDay, quizAnswers, notes } = req.body;
-        
-        const plan = await learningPlansCollection.findOne({ 
-            userEmail, 
-            isActive: true 
-        });
-
-        if (!plan) {
-            return res.status(404).json({ 
-                success: false, 
-                error: 'No active learning plan found' 
-            });
-        }
-
-        const lessonIndex = plan.lessons.findIndex(l => l.day === lessonDay);
-        if (lessonIndex === -1) {
-            return res.status(404).json({ 
-                success: false, 
-                error: 'Lesson not found' 
-            });
-        }
-
-        const lesson = plan.lessons[lessonIndex];
-        
-        let quizScore = null;
-        if (quizAnswers && lesson.quiz) {
-            let correct = 0;
-            lesson.quiz.forEach((q, i) => {
-                if (quizAnswers[i] === q.answer) correct++;
-            });
-            quizScore = Math.round((correct / lesson.quiz.length) * 100);
-        }
-
-        plan.lessons[lessonIndex].completed = true;
-        plan.lessons[lessonIndex].completedAt = new Date().toISOString();
-        plan.lessons[lessonIndex].quizScore = quizScore;
-        if (notes) plan.lessons[lessonIndex].notes = notes;
-
-        plan.progress.completedDays += 1;
-        if (quizScore !== null && quizScore >= 70) {
-            plan.progress.totalQuizzesPassed += 1;
-        }
-        
-        const allScores = plan.lessons
-            .filter(l => l.quizScore !== null)
-            .map(l => l.quizScore);
-        if (allScores.length > 0) {
-            plan.progress.averageScore = Math.round(
-                allScores.reduce((a, b) => a + b, 0) / allScores.length
-            );
-        }
-
-        const today = new Date().toISOString().split('T')[0];
-        const lastActivity = new Date(plan.progress.lastActivity).toISOString().split('T')[0];
-        if (today === lastActivity) {
-            plan.progress.streak += 1;
-        } else {
-            const yesterday = new Date();
-            yesterday.setDate(yesterday.getDate() - 1);
-            const yesterdayStr = yesterday.toISOString().split('T')[0];
-            if (lastActivity === yesterdayStr) {
-                plan.progress.streak += 1;
-            } else {
-                plan.progress.streak = 1;
-            }
-        }
-        plan.progress.lastActivity = new Date().toISOString();
-
-        if (plan.progress.completedDays >= plan.totalDays) {
-            plan.isActive = false;
-            plan.completedAt = new Date().toISOString();
-        }
-
-        await learningPlansCollection.updateOne(
-            { _id: plan._id },
-            { 
-                $set: { 
-                    lessons: plan.lessons,
-                    progress: plan.progress,
-                    isActive: plan.isActive,
-                    completedAt: plan.completedAt
-                } 
-            }
-        );
-
-        res.json({
-            success: true,
-            data: {
-                completed: true,
-                quizScore: quizScore,
-                progress: plan.progress,
-                message: quizScore >= 70 ? '🎉 Great job! Lesson completed!' : '📚 Lesson completed! Keep practicing!'
-            }
-        });
-    } catch (error) {
-        console.error('Error completing lesson:', error);
-        res.status(500).json({ 
-            success: false, 
-            error: 'Failed to complete lesson' 
-        });
-    }
-});
-
-app.get("/api/learning-plan/overview/:userEmail", async (req, res) => {
-    try {
-        const { userEmail } = req.params;
-        
-        const plan = await learningPlansCollection.findOne({ 
-            userEmail 
-        });
-
-        if (!plan) {
-            return res.status(404).json({ 
-                success: false, 
-                error: 'No learning plan found' 
-            });
-        }
-
-        const totalLessons = plan.lessons.length;
-        const completedLessons = plan.lessons.filter(l => l.completed).length;
-        const completionRate = totalLessons > 0 ? Math.round((completedLessons / plan.totalDays) * 100) : 0;
-
-        res.json({
-            success: true,
-            data: {
-                plan: {
-                    jobRole: plan.jobRole,
-                    totalDays: plan.totalDays,
-                    currentDay: plan.currentDay,
-                    isActive: plan.isActive,
-                    startedAt: plan.startedAt,
-                    completedAt: plan.completedAt
-                },
-                progress: {
-                    ...plan.progress,
-                    completionRate,
-                    totalLessons,
-                    completedLessons
-                },
-                recentLessons: plan.lessons.slice(-5).reverse()
-            }
-        });
-    } catch (error) {
-        console.error('Error fetching overview:', error);
-        res.status(500).json({ 
-            success: false, 
-            error: 'Failed to fetch overview' 
-        });
-    }
-});
 
 // ===== APPLICATION ROUTES =====
 app.post("/application", async (req, res) => {
@@ -1474,6 +1724,9 @@ async function sendDailyRemindersToAll() {
         console.error('Error in sendDailyRemindersToAll:', error);
     }
 }
+
+
+
 
 // ===== ROOT ROUTE =====
 app.get("/", (req, res) => {
