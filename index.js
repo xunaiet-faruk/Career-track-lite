@@ -55,6 +55,42 @@ const upload = multer({
     fileFilter: fileFilter
 });
 
+// Video upload for mock interviews (memory storage)
+const videoUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 20 * 1024 * 1024 },
+    fileFilter: (req, file, cb) => {
+        const allowed = ['video/webm', 'video/mp4', 'video/ogg'];
+        if (allowed.includes(file.mimetype)) cb(null, true);
+        else cb(new Error('Only webm, mp4, or ogg video is allowed'), false);
+    }
+});
+
+const imageStorage = multer.diskStorage({
+    destination: function (req, file, cb) {
+        cb(null, uploadDir);
+    },
+    filename: function (req, file, cb) {
+        const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
+        cb(null, 'photo-' + uniqueSuffix + path.extname(file.originalname));
+    }
+});
+
+const imageFileFilter = (req, file, cb) => {
+    const allowedImageTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/jpg'];
+    if (allowedImageTypes.includes(file.mimetype)) {
+        cb(null, true);
+    } else {
+        cb(new Error('Only JPG, PNG, and WEBP images are allowed'), false);
+    }
+};
+
+const uploadImage = multer({
+    storage: imageStorage,
+    limits: { fileSize: 3 * 1024 * 1024 },
+    fileFilter: imageFileFilter
+});
+
 const uri = `mongodb+srv://${process.env.USER_NAME}:${process.env.USER_PASS}@cluster0.ot66xwb.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0`;
 
 const client = new MongoClient(uri, {
@@ -69,6 +105,7 @@ let applicationsCollection;
 let resumesCollection;
 let learningPlansCollection;
 let coverLettersCollection;
+let mockInterviewsCollection; // Moved to global scope
 
 // ==================== DATABASE CONNECTION ====================
 async function run() {
@@ -80,13 +117,15 @@ async function run() {
         applicationsCollection = client.db("careerTrackLiteDB").collection("addapplication");
         resumesCollection = client.db("careerTrackLiteDB").collection("resumes");
         learningPlansCollection = client.db("careerTrackLiteDB").collection("learningplans");
-        coverLettersCollection = client.db("careerTrackLiteDB").collection("coverletters"); // 👈 এইটা যোগ করো
+        coverLettersCollection = client.db("careerTrackLiteDB").collection("coverletters");
+        mockInterviewsCollection = client.db("careerTrackLiteDB").collection("mockinterviews");
 
         console.log("📁 Collections ready:");
         console.log("  - applications: ✅");
         console.log("  - resumes: ✅");
         console.log("  - learningPlans: ✅");
-        console.log("  - coverLetters: ✅"); 
+        console.log("  - coverLetters: ✅");
+        console.log("  - mockInterviews: ✅");
     } catch (error) {
         console.error("❌ MongoDB Connection Error:", error);
     }
@@ -109,12 +148,20 @@ const transporter = nodemailer.createTransport({
 });
 
 const genAI = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-const GEMINI_MODEL =  'gemini-2.0-flash';
+const GEMINI_MODEL = 'gemini-2.0-flash';
 
 async function generateWithGemini(prompt) {
     const response = await genAI.models.generateContent({
         model: GEMINI_MODEL,
         contents: prompt
+    });
+    return response.text;
+}
+
+async function generateWithGeminiMultimodal(parts) {
+    const response = await genAI.models.generateContent({
+        model: GEMINI_MODEL,
+        contents: [{ role: 'user', parts }]
     });
     return response.text;
 }
@@ -161,6 +208,375 @@ async function analyzeInterviewDate(interviewDate) {
         status = 'enough';
     }
     return { daysLeft, status };
+}
+
+function clampScore(n) {
+    const num = Number(n);
+    if (isNaN(num)) return 65;
+    return Math.max(0, Math.min(100, Math.round(num)));
+}
+
+// ==================== MOCK INTERVIEW ROUTES ====================
+function registerMockInterviewRoutes(app, collection) {
+    // Setup interview - generate questions
+    app.post('/api/mock-interview/setup', async (req, res) => {
+        try {
+            const { userEmail, jobRole, experienceLevel, interviewType, difficulty, questionCount } = req.body;
+            
+            if (!userEmail || !jobRole) {
+                return res.status(400).json({ success: false, message: 'userEmail and jobRole are required' });
+            }
+
+            const questions = await generateMockInterviewQuestions({
+                jobRole,
+                experienceLevel: experienceLevel || 'Mid',
+                interviewType: interviewType || 'Mixed',
+                difficulty: difficulty || 'Medium',
+                questionCount: questionCount || 6
+            });
+
+            const interviewDoc = {
+                userEmail,
+                jobRole,
+                experienceLevel: experienceLevel || 'Mid',
+                interviewType: interviewType || 'Mixed',
+                difficulty: difficulty || 'Medium',
+                questions,
+                answers: [],
+                status: 'active',
+                startedAt: new Date().toISOString(),
+                createdAt: new Date()
+            };
+
+            const result = await collection.insertOne(interviewDoc);
+            interviewDoc._id = result.insertedId;
+
+            res.json({ success: true, data: interviewDoc });
+        } catch (error) {
+            console.error('❌ Setup interview error:', error);
+            res.status(500).json({ success: false, message: error.message });
+        }
+    });
+
+    // Analyze answer with video
+    app.post('/api/mock-interview/:id/analyze-answer', videoUpload.single('video'), async (req, res) => {
+        try {
+            const { id } = req.params;
+            const { questionIndex, clientHeuristics } = req.body;
+            
+            if (!req.file) {
+                return res.status(400).json({ success: false, message: 'No video file uploaded' });
+            }
+
+            const interview = await collection.findOne({ _id: new ObjectId(id) });
+            if (!interview) {
+                return res.status(404).json({ success: false, message: 'Interview not found' });
+            }
+
+            const idx = parseInt(questionIndex);
+            if (idx < 0 || idx >= interview.questions.length) {
+                return res.status(400).json({ success: false, message: 'Invalid question index' });
+            }
+
+            const question = interview.questions[idx];
+            const videoBuffer = req.file.buffer;
+            const mimeType = req.file.mimetype;
+
+            // Analyze with Gemini
+            const geminiScores = await analyzeAnswerVideoWithGemini({
+                videoBuffer,
+                mimeType,
+                question: question.question,
+                jobRole: interview.jobRole,
+                idealAnswerPoints: question.idealAnswerPoints || []
+            });
+
+            // Merge with client heuristics
+            const heuristics = clientHeuristics ? JSON.parse(clientHeuristics) : {};
+            const mergedScores = mergeAnswerScores(geminiScores, heuristics);
+
+            const answerData = {
+                questionIndex: idx,
+                question: question.question,
+                scores: mergedScores,
+                analyzedAt: new Date().toISOString()
+            };
+
+            // Update interview with answer
+            await collection.updateOne(
+                { _id: new ObjectId(id) },
+                { $push: { answers: answerData } }
+            );
+
+            res.json({ success: true, data: answerData });
+        } catch (error) {
+            console.error('❌ Analyze answer error:', error);
+            res.status(500).json({ success: false, message: error.message });
+        }
+    });
+
+    // Finish interview
+    app.post('/api/mock-interview/:id/finish', async (req, res) => {
+        try {
+            const { id } = req.params;
+            
+            const interview = await collection.findOne({ _id: new ObjectId(id) });
+            if (!interview) {
+                return res.status(404).json({ success: false, message: 'Interview not found' });
+            }
+
+            // Generate overall summary
+            const summary = await generateOverallSummary(interview);
+            const overallScores = computeOverallScores(interview.answers || []);
+
+            const report = {
+                overallScores,
+                summary,
+                completedAt: new Date().toISOString()
+            };
+
+            await collection.updateOne(
+                { _id: new ObjectId(id) },
+                { $set: { status: 'completed', report, completedAt: new Date().toISOString() } }
+            );
+
+            res.json({ success: true, data: report });
+        } catch (error) {
+            console.error('❌ Finish interview error:', error);
+            res.status(500).json({ success: false, message: error.message });
+        }
+    });
+}
+
+// ==================== MOCK INTERVIEW FUNCTIONS ====================
+const INTERVIEW_TYPE_MIX = {
+    Technical: { technical: 7, behavioral: 2, situational: 1 },
+    HR: { technical: 0, behavioral: 6, situational: 4 },
+    Behavioral: { technical: 1, behavioral: 7, situational: 2 },
+    Mixed: { technical: 4, behavioral: 3, situational: 3 }
+};
+
+async function generateMockInterviewQuestions({ jobRole, experienceLevel, interviewType, difficulty, questionCount }) {
+    const count = Math.min(Math.max(Number(questionCount) || 6, 3), 12);
+    const mix = INTERVIEW_TYPE_MIX[interviewType] || INTERVIEW_TYPE_MIX.Mixed;
+
+    const prompt = `
+You are a senior interview panelist conducting a ${difficulty || 'Medium'} difficulty, ${interviewType || 'Mixed'} interview
+for a ${experienceLevel || 'Mid'}-level "${jobRole}" candidate.
+
+Generate EXACTLY ${count} interview questions, roughly matching this mix (adjust proportionally to ${count} total):
+- Technical/role-specific: ~${mix.technical}
+- Behavioral: ~${mix.behavioral}
+- Situational/problem-solving: ~${mix.situational}
+
+For each question also return:
+- "category": one of "Technical", "Behavioral", "Situational"
+- "suggestedTimeSeconds": a fair amount of time to answer well (60-180), scaled to ${difficulty || 'Medium'} difficulty
+- "idealAnswerPoints": 2-3 short bullet strings on what a strong answer should cover (for later grading, NOT shown to the candidate while answering)
+
+Return ONLY a JSON array, no other text:
+[
+  {"question": "...", "category": "Technical", "suggestedTimeSeconds": 120, "idealAnswerPoints": ["...", "..."]}
+]
+`;
+
+    try {
+        const response = await generateWithGemini(prompt);
+        const jsonMatch = response.match(/\[[\s\S]*\]/);
+        if (!jsonMatch) return getFallbackMockQuestions(jobRole, count);
+
+        const parsed = JSON.parse(jsonMatch[0]);
+        const valid = parsed.filter(q => q.question && typeof q.question === 'string');
+        if (valid.length < Math.min(3, count)) return getFallbackMockQuestions(jobRole, count);
+
+        return valid.slice(0, count).map((q, i) => ({
+            index: i,
+            question: q.question,
+            category: q.category || 'Behavioral',
+            suggestedTimeSeconds: Number(q.suggestedTimeSeconds) > 0 ? Number(q.suggestedTimeSeconds) : 120,
+            idealAnswerPoints: Array.isArray(q.idealAnswerPoints) ? q.idealAnswerPoints : []
+        }));
+    } catch (error) {
+        console.error('❌ Mock interview question generation error:', error.message);
+        return getFallbackMockQuestions(jobRole, count);
+    }
+}
+
+function getFallbackMockQuestions(jobRole, count) {
+    const base = [
+        { question: `Tell me about yourself and what draws you to this ${jobRole} role.`, category: 'Behavioral' },
+        { question: `Walk me through a challenging project related to ${jobRole} and how you handled it.`, category: 'Situational' },
+        { question: `What are the core skills required for a ${jobRole}, and how do you rate yourself on each?`, category: 'Technical' },
+        { question: `Describe a time you disagreed with a teammate or manager. How did you resolve it?`, category: 'Behavioral' },
+        { question: `How would you approach solving a problem you've never seen before in this field?`, category: 'Situational' },
+        { question: `Where do you see yourself in 3-5 years as a ${jobRole}?`, category: 'Behavioral' },
+        { question: `What's a mistake you made in a past role and what did you learn from it?`, category: 'Behavioral' },
+        { question: `How do you prioritize when you have multiple deadlines at once?`, category: 'Situational' },
+        { question: `What tools or technologies do you rely on most as a ${jobRole}, and why?`, category: 'Technical' },
+        { question: `Why should we hire you over another ${jobRole} candidate?`, category: 'Behavioral' },
+        { question: `Describe your ideal team and work environment.`, category: 'Behavioral' },
+        { question: `How do you handle receiving critical feedback on your work?`, category: 'Behavioral' }
+    ];
+    return base.slice(0, count).map((q, i) => ({
+        index: i, question: q.question, category: q.category, suggestedTimeSeconds: 120, idealAnswerPoints: []
+    }));
+}
+
+async function analyzeAnswerVideoWithGemini({ videoBuffer, mimeType, question, jobRole, idealAnswerPoints }) {
+    const base64Video = videoBuffer.toString('base64');
+
+    const prompt = `
+You are an expert interview coach. Watch and listen to this video of a candidate answering an interview
+question for a "${jobRole}" position.
+
+QUESTION ASKED: "${question}"
+${idealAnswerPoints && idealAnswerPoints.length ? `WHAT A STRONG ANSWER SHOULD COVER: ${idealAnswerPoints.join('; ')}` : ''}
+
+Evaluate the candidate's SPOKEN answer only (do not comment on appearance/visuals — that's assessed separately).
+Score each category 0-100:
+- communication: fluency, grammar, vocabulary, sentence structure
+- speakingClarity: pace, pronunciation clarity, use of filler words (uh/um/like)
+- voiceConfidence: how confident/steady the voice/tone sounds
+- answerQuality: relevance to the question, accuracy, completeness, structure
+
+Also estimate:
+- fillerWordCount: rough count of filler words used
+- transcriptSummary: 1-2 sentence summary of what they actually said
+- feedback: 2-3 short, specific, actionable coaching tips
+
+Return ONLY this JSON, no other text:
+{
+  "communication": 0,
+  "speakingClarity": 0,
+  "voiceConfidence": 0,
+  "answerQuality": 0,
+  "fillerWordCount": 0,
+  "transcriptSummary": "",
+  "feedback": ["", ""]
+}
+`;
+
+    try {
+        const text = await generateWithGeminiMultimodal([
+            { inlineData: { mimeType, data: base64Video } },
+            { text: prompt }
+        ]);
+        const jsonMatch = text.match(/\{[\s\S]*\}/);
+        if (!jsonMatch) return getFallbackAnswerAnalysis();
+        const parsed = JSON.parse(jsonMatch[0]);
+        return {
+            communication: clampScore(parsed.communication),
+            speakingClarity: clampScore(parsed.speakingClarity),
+            voiceConfidence: clampScore(parsed.voiceConfidence),
+            answerQuality: clampScore(parsed.answerQuality),
+            fillerWordCount: Number(parsed.fillerWordCount) || 0,
+            transcriptSummary: parsed.transcriptSummary || '',
+            feedback: Array.isArray(parsed.feedback) ? parsed.feedback : []
+        };
+    } catch (error) {
+        console.error('❌ Gemini video analysis error:', error.message);
+        return getFallbackAnswerAnalysis();
+    }
+}
+
+function getFallbackAnswerAnalysis() {
+    return {
+        communication: 70, speakingClarity: 70, voiceConfidence: 70, answerQuality: 65,
+        fillerWordCount: 0,
+        transcriptSummary: 'Analysis unavailable — using baseline estimate.',
+        feedback: ['Try to structure your answer with a clear beginning, middle, and end.', 'Practice reducing filler words like "um" and "uh".']
+    };
+}
+
+function mergeAnswerScores(geminiScores, clientHeuristics) {
+    const ch = clientHeuristics || {};
+    const eyeContact = clampScore(ch.eyeContactScore);
+    const facialExpression = clampScore(ch.facialExpressionScore);
+    const bodyLanguage = clampScore(ch.bodyLanguageScore);
+
+    const confidence = clampScore((geminiScores.voiceConfidence * 0.6) + (facialExpression * 0.2) + (eyeContact * 0.2));
+
+    const categoryScores = {
+        communication: geminiScores.communication,
+        speakingClarity: geminiScores.speakingClarity,
+        answerQuality: geminiScores.answerQuality,
+        eyeContact,
+        facialExpression,
+        bodyLanguage,
+        confidence
+    };
+
+    const overall = clampScore(
+        Object.values(categoryScores).reduce((a, b) => a + b, 0) / Object.values(categoryScores).length
+    );
+
+    return {
+        ...categoryScores,
+        overall,
+        fillerWordCount: geminiScores.fillerWordCount,
+        transcriptSummary: geminiScores.transcriptSummary,
+        feedback: geminiScores.feedback
+    };
+}
+
+async function generateOverallSummary(interviewDoc) {
+    const answered = interviewDoc.answers || [];
+    if (answered.length === 0) {
+        return { strengths: [], weaknesses: [], recommendation: 'No answers were recorded.' };
+    }
+
+    const avg = (key) => Math.round(answered.reduce((sum, a) => sum + (a.scores?.[key] || 0), 0) / answered.length);
+
+    const summaryPrompt = `
+A candidate completed a ${interviewDoc.interviewType} mock interview for a "${interviewDoc.jobRole}" role
+(${interviewDoc.experienceLevel} level, ${interviewDoc.difficulty} difficulty).
+
+Average scores across all ${answered.length} questions:
+- Communication: ${avg('communication')}
+- Speaking Clarity: ${avg('speakingClarity')}
+- Answer Quality: ${avg('answerQuality')}
+- Eye Contact: ${avg('eyeContact')}
+- Facial Expression: ${avg('facialExpression')}
+- Body Language: ${avg('bodyLanguage')}
+- Confidence: ${avg('confidence')}
+
+Per-question transcript summaries: ${answered.map((a, i) => `Q${i + 1}: ${a.scores?.transcriptSummary || 'N/A'}`).join(' | ')}
+
+Based on this, return ONLY this JSON:
+{
+  "strengths": ["...", "...", "..."],
+  "weaknesses": ["...", "...", "..."],
+  "recommendation": "One encouraging but honest sentence summarizing overall performance and next step."
+}
+`;
+
+    try {
+        const text = await generateWithGemini(summaryPrompt);
+        const jsonMatch = text.match(/\{[\s\S]*\}/);
+        if (!jsonMatch) throw new Error('no json');
+        return JSON.parse(jsonMatch[0]);
+    } catch (error) {
+        console.error('❌ Overall summary generation error:', error.message);
+        return {
+            strengths: ['Completed the full mock interview'],
+            weaknesses: ['Summary generation unavailable this time'],
+            recommendation: 'Review your per-question feedback above and try another session to track improvement.'
+        };
+    }
+}
+
+function computeOverallScores(answers) {
+    const categories = ['communication', 'speakingClarity', 'answerQuality', 'eyeContact', 'facialExpression', 'bodyLanguage', 'confidence'];
+    const result = {};
+    categories.forEach(cat => {
+        result[cat] = answers.length
+            ? Math.round(answers.reduce((sum, a) => sum + (a.scores?.[cat] || 0), 0) / answers.length)
+            : 0;
+    });
+    result.overall = answers.length
+        ? Math.round(categories.reduce((sum, cat) => sum + result[cat], 0) / categories.length)
+        : 0;
+    return result;
 }
 
 // ==================== AI INTERVIEW QA FUNCTIONS ====================
@@ -267,11 +683,11 @@ function getRoleSpecificFallback(jobRole, companyName) {
         },
         {
             question: `Describe a challenging ${jobRole} project you worked on.`,
-            answer: `I worked on a complex ${jobRole} project where I had to [specific challenge]. I overcame this by [specific solution], resulting in [positive outcome].`
+            answer: `I worked on a complex ${jobRole} project where I had to overcome various challenges. I overcame this by implementing best practices and leveraging my ${jobRole} expertise, resulting in delivering the project on time and exceeding expectations.`
         },
         {
             question: `What tools and technologies do you use in ${jobRole}?`,
-            answer: `I use industry-standard tools including [list tools]. I'm also proficient in [additional technologies] that complement my ${jobRole} work.`
+            answer: `I use industry-standard tools including various ${jobRole} tools. I'm also proficient in complementary technologies that enhance my ${jobRole} work.`
         },
         {
             question: `How do you handle tight deadlines in ${jobRole} projects?`,
@@ -283,11 +699,11 @@ function getRoleSpecificFallback(jobRole, companyName) {
         },
         {
             question: `How do you collaborate with team members in ${jobRole} projects?`,
-            answer: `I believe in open communication, regular updates, and collaborative problem-solving. I use tools like Slack, Jira, and GitHub for effective teamwork.`
+            answer: `I believe in open communication, regular updates, and collaborative problem-solving. I use various collaboration tools for effective teamwork.`
         },
         {
             question: `What's your biggest achievement in ${jobRole}?`,
-            answer: `My biggest achievement was [specific achievement] that resulted in [quantifiable outcome] and was recognized by [management/clients].`
+            answer: `My biggest achievement was successfully delivering a ${jobRole} project that saved time and resources, resulting in measurable improvements in efficiency and quality.`
         },
         {
             question: `How do you handle feedback and criticism in your ${jobRole} work?`,
@@ -299,29 +715,7 @@ function getRoleSpecificFallback(jobRole, companyName) {
         }
     ];
 
-    return genericQuestions.map(q => ({
-        question: q.question,
-        answer: q.answer.replace(/\[.*?\]/g, match => {
-            if (match.includes('specific challenge')) {
-                return `a ${jobRole} challenge requiring innovative solutions`;
-            } else if (match.includes('specific solution')) {
-                return `implementing best practices and leveraging my ${jobRole} expertise`;
-            } else if (match.includes('positive outcome')) {
-                return `delivering the project on time and exceeding expectations`;
-            } else if (match.includes('list tools')) {
-                return `${jobRole} tools like [specific tools for this role]`;
-            } else if (match.includes('additional technologies')) {
-                return `complementary technologies`;
-            } else if (match.includes('specific achievement')) {
-                return `successfully delivering a ${jobRole} project that saved time and resources`;
-            } else if (match.includes('quantifiable outcome')) {
-                return `measurable improvements in efficiency and quality`;
-            } else if (match.includes('management/clients')) {
-                return `my team and clients`;
-            }
-            return match;
-        })
-    }));
+    return genericQuestions;
 }
 
 function getGenericFallbackQuestions() {
@@ -369,42 +763,7 @@ function getGenericFallbackQuestions() {
     ];
 }
 
-function getFallbackQuestions(jobRole) {
-    const role = (jobRole || '').toLowerCase();
-    let questions = [];
-    
-    if (role.includes('frontend') || role.includes('react')) {
-        questions = [
-            { question: "Tell me about yourself and your experience with frontend development?", answer: "I am a passionate frontend developer with expertise in React, JavaScript, and modern web technologies..." },
-            { question: "What are the key features of React?", answer: "React key features include Virtual DOM, JSX, Component-based architecture, One-way data binding, Hooks..." },
-            { question: "Explain the difference between state and props in React.", answer: "Props are read-only data passed from parent to child components. State is mutable data managed within a component..." },
-            { question: "What is the virtual DOM and how does it work?", answer: "Virtual DOM is a lightweight copy of the real DOM. React uses it to track changes and efficiently update only the changed parts..." },
-            { question: "Explain useEffect hook with an example.", answer: "useEffect is used for side effects like API calls, subscriptions, or DOM manipulation..." },
-            { question: "What is JSX and why is it used?", answer: "JSX is a syntax extension for JavaScript that allows writing HTML-like code in React..." },
-            { question: "How do you handle state management in large React applications?", answer: "For large applications, I use Redux, Context API, or Zustand..." },
-            { question: "Explain the concept of lifting state up in React.", answer: "Lifting state up means moving shared state to the closest common ancestor component..." },
-            { question: "What are React Hooks and why are they useful?", answer: "Hooks are functions that let you use state and lifecycle features in functional components..." },
-            { question: "How do you optimize performance in React applications?", answer: "I use React.memo, useMemo, useCallback, code splitting, lazy loading..." }
-        ];
-    } else {
-        questions = [
-            { question: "Tell me about yourself?", answer: "I am a passionate professional with experience in my field..." },
-            { question: "Why do you want to work at our company?", answer: "I admire your company's innovation and culture..." },
-            { question: "What are your greatest strengths?", answer: "My greatest strengths are problem-solving, teamwork, and adaptability..." },
-            { question: "Where do you see yourself in 5 years?", answer: "I see myself growing as a professional, taking on more responsibilities..." },
-            { question: "How do you handle pressure and deadlines?", answer: "I prioritize tasks, communicate clearly, and work efficiently..." },
-            { question: "Tell me about a challenge you faced at work.", answer: "I faced a challenging project where we had to deliver in a tight deadline..." },
-            { question: "Why should we hire you?", answer: "I bring a unique combination of technical skills and soft skills..." },
-            { question: "What is your approach to problem-solving?", answer: "I break down problems into smaller parts, analyze each part..." },
-            { question: "How do you stay updated with industry trends?", answer: "I follow industry blogs, attend webinars, take online courses..." },
-            { question: "Do you have any questions for us?", answer: "I would like to know about the team culture, growth opportunities..." }
-        ];
-    }
-    return questions;
-}
-
-
-
+// ==================== SEND DAILY REMINDER ====================
 async function sendDailyReminder(interview) {
     try {
         const dateValue = getInterviewDate(interview);
@@ -543,7 +902,25 @@ async function sendDailyReminder(interview) {
     }
 }
 
+async function generateAIReminder(interview, daysLeft, status) {
+    const prompt = `
+You are an interview preparation coach. The user has an interview at ${interview.companyName} for a ${getJobRole(interview)} role in ${daysLeft} days (status: ${status}).
 
+Write a short, encouraging daily reminder/tip (2-3 sentences) that:
+- Addresses the ${status} status: ${status === 'today' ? 'final preparation and confidence' : status === 'urgent' ? 'intensive focus' : 'steady progress'}
+- Gives one specific actionable tip for today
+- Is warm and motivating
+
+Return ONLY the tip text.`;
+    
+    try {
+        const text = await generateWithGemini(prompt);
+        return text || `💡 Focus on preparing for your ${getJobRole(interview) || 'upcoming'} interview at ${interview.companyName}. Every day of preparation brings you closer to success!`;
+    } catch (error) {
+        console.error('AI Reminder Error:', error);
+        return `💡 Focus on preparing for your ${getJobRole(interview) || 'upcoming'} interview at ${interview.companyName}. Every day of preparation brings you closer to success!`;
+    }
+}
 
 // ==================== AI RESUME REVIEW FUNCTIONS ====================
 async function analyzeResumeWithAI(resumeText, jobRole) {
@@ -639,6 +1016,7 @@ function getFallbackResumeAnalysis() {
         recommendation: "A solid resume with room for improvement. Focus on adding measurable achievements and relevant keywords."
     };
 }
+
 // ==================== AI COVER LETTER FUNCTIONS ====================
 async function generateCoverLetterAI(data) {
     const {
@@ -741,34 +1119,167 @@ Sincerely,
 ${applicant}`;
 }
 
+// ==================== DAILY LEARNING PLAN FUNCTIONS ====================
+async function generateDailyLesson(jobRole, day, totalDays) {
+    const prompt = `
+You are creating Day ${day} of a ${totalDays}-day learning plan for someone preparing for a ${jobRole} role.
 
+Create a comprehensive lesson that includes:
+1. A title
+2. A brief introduction/overview
+3. 3-5 key learning points (bullet points)
+4. A short summary
+5. A quiz with 3 multiple-choice questions (each with 4 options and the correct answer index 0-3)
+6. An explanation for each answer
 
-const imageStorage = multer.diskStorage({
-    destination: function (req, file, cb) {
-        cb(null, uploadDir);
-    },
-    filename: function (req, file, cb) {
-        const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-        cb(null, 'photo-' + uniqueSuffix + path.extname(file.originalname));
+Format as JSON:
+{
+  "title": "Lesson title",
+  "introduction": "Brief intro",
+  "keyPoints": ["point1", "point2", "point3"],
+  "summary": "Brief summary",
+  "quiz": [
+    {
+      "question": "Question text?",
+      "options": ["A)", "B)", "C)", "D)"],
+      "answer": 0,
+      "explanation": "Explanation of correct answer"
     }
-});
+  ]
+}
 
-const imageFileFilter = (req, file, cb) => {
-    const allowedImageTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/jpg'];
-    if (allowedImageTypes.includes(file.mimetype)) {
-        cb(null, true);
-    } else {
-        cb(new Error('Only JPG, PNG, and WEBP images are allowed'), false);
+Make it focused, practical, and relevant to ${jobRole}. Return ONLY valid JSON.`;
+
+    try {
+        const text = await generateWithGemini(prompt);
+        const jsonMatch = text.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+            return JSON.parse(jsonMatch[0]);
+        }
+        return getFallbackLesson(day, jobRole);
+    } catch (error) {
+        console.error('Lesson Generation Error:', error);
+        return getFallbackLesson(day, jobRole);
     }
-};
+}
 
-const uploadImage = multer({
-    storage: imageStorage,
-    limits: { fileSize: 3 * 1024 * 1024 },
-    fileFilter: imageFileFilter
-});
+function getFallbackLesson(day, jobRole) {
+    return {
+        title: `Day ${day}: ${jobRole} Fundamentals`,
+        introduction: `Welcome to Day ${day} of your ${jobRole} learning journey. Today we'll cover essential concepts.`,
+        keyPoints: [
+            "Understanding the core concepts",
+            "Key terminology and definitions",
+            "Best practices and approaches",
+            "Common challenges and solutions",
+            "Practical applications"
+        ],
+        summary: `Today's lesson provided a solid foundation in ${jobRole} concepts. Continue practicing to reinforce your learning.`,
+        quiz: [
+            {
+                question: "What is the most important aspect of ${jobRole}?",
+                options: [
+                    "A) Understanding the fundamentals",
+                    "B) Memorizing theory",
+                    "C) Following trends blindly",
+                    "D) Working in isolation"
+                ],
+                answer: 0,
+                explanation: "Understanding the fundamentals is crucial for building expertise in any field."
+            },
+            {
+                question: "What is the best approach to learning ${jobRole}?",
+                options: [
+                    "A) Reading only theory",
+                    "B) Practical application",
+                    "C) Avoiding challenges",
+                    "D) Working without feedback"
+                ],
+                answer: 1,
+                explanation: "Practical application helps reinforce learning and build real-world skills."
+            },
+            {
+                question: "How should you handle difficult concepts in ${jobRole}?",
+                options: [
+                    "A) Skip them",
+                    "B) Memorize without understanding",
+                    "C) Break them down and practice",
+                    "D) Only learn from one source"
+                ],
+                answer: 2,
+                explanation: "Breaking down complex concepts and practicing them is the most effective learning strategy."
+            }
+        ]
+    };
+}
 
-// ==================== API ROUTES ====================
+function normalizeLessonForFrontend(rawLesson, day) {
+    // Ensure the lesson has all required fields for the frontend
+    const quiz = Array.isArray(rawLesson.quiz) ? rawLesson.quiz.map(q => ({
+        question: q.question || '',
+        options: Array.isArray(q.options) ? q.options : [],
+        answer: typeof q.answer === 'number' ? q.answer : 0,
+        explanation: q.explanation || ''
+    })) : [];
+
+    return {
+        day,
+        title: rawLesson.title || `Day ${day}`,
+        introduction: rawLesson.introduction || '',
+        keyPoints: Array.isArray(rawLesson.keyPoints) ? rawLesson.keyPoints : [],
+        summary: rawLesson.summary || '',
+        quiz: quiz.length > 0 ? quiz : getDefaultQuiz(day),
+        completed: false,
+        quizScore: null,
+        notes: '',
+        completedAt: null
+    };
+}
+
+function getDefaultQuiz(day) {
+    return [
+        {
+            question: `What is the main goal of this lesson?`,
+            options: [
+                "A) Understanding the basics",
+                "B) Memorizing facts",
+                "C) Passing the quiz",
+                "D) Completing the course"
+            ],
+            answer: 0,
+            explanation: "The main goal of each lesson is to build understanding of key concepts."
+        },
+        {
+            question: `How should you approach this lesson?`,
+            options: [
+                "A) Skip to the quiz",
+                "B) Read through and understand",
+                "C) Just memorize answers",
+                "D) Only read the summary"
+            ],
+            answer: 1,
+            explanation: "Reading through and understanding the material is the best approach to learning."
+        },
+        {
+            question: `What is the most important takeaway?`,
+            options: [
+                "A) Every detail is equally important",
+                "B) Focus on practical applications",
+                "C) The quiz is all that matters",
+                "D) Speed is more important than understanding"
+            ],
+            answer: 1,
+            explanation: "Focusing on practical applications helps build real-world skills."
+        }
+    ];
+}
+
+// ==================== ROUTES ====================
+
+// Register mock interview routes if collection exists
+if (mockInterviewsCollection) {
+    registerMockInterviewRoutes(app, mockInterviewsCollection);
+}
 
 // ===== RESUME ROUTES =====
 app.post("/api/resume/upload", upload.single('resume'), async (req, res) => {
@@ -932,7 +1443,7 @@ app.delete("/api/resume/:id", async (req, res) => {
     }
 });
 
-// ---------- 1. CREATE New Learning Plan ----------
+// ===== LEARNING PLAN ROUTES =====
 app.post('/api/learning-plan/create', async (req, res) => {
     try {
         const { userEmail, jobRole, totalDays } = req.body;
@@ -944,7 +1455,6 @@ app.post('/api/learning-plan/create', async (req, res) => {
             });
         }
 
-        // Check if there's already an active plan for this user/role
         const existingPlan = await learningPlansCollection.findOne({ 
             userEmail, 
             jobRole, 
@@ -959,14 +1469,12 @@ app.post('/api/learning-plan/create', async (req, res) => {
             });
         }
 
-        const days = Number(totalDays) || 7; // Default to 7 days if not specified
+        const days = Number(totalDays) || 7;
 
-        // Generate Day 1 lesson
         console.log(`📚 Generating day 1 lesson for ${jobRole}...`);
         const rawLesson = await generateDailyLesson(jobRole, 1, days);
         const lesson1 = normalizeLessonForFrontend(rawLesson, 1);
 
-        // Create the plan document
         const plan = {
             userEmail,
             jobRole,
@@ -1006,19 +1514,16 @@ app.post('/api/learning-plan/create', async (req, res) => {
     }
 });
 
-// ---------- 2. GET Today's Lesson ----------
 app.get('/api/learning-plan/today/:email', async (req, res) => {
     try {
         const { email } = req.params;
         
-        // Find the most recent active plan for this user
         const plan = await learningPlansCollection.findOne({ 
             userEmail: email, 
             isActive: true 
         });
 
         if (!plan) {
-            // Check if user has any plan at all (completed ones)
             const anyPlan = await learningPlansCollection.findOne(
                 { userEmail: email },
                 { sort: { createdAt: -1 } }
@@ -1038,16 +1543,13 @@ app.get('/api/learning-plan/today/:email', async (req, res) => {
             });
         }
 
-        // Check if current day's lesson exists
         let currentLesson = plan.lessons.find(l => l.day === plan.currentDay);
         
-        // If lesson doesn't exist, generate it
         if (!currentLesson) {
             console.log(`📚 Generating day ${plan.currentDay} lesson for ${plan.jobRole}...`);
             const rawLesson = await generateDailyLesson(plan.jobRole, plan.currentDay, plan.totalDays);
             currentLesson = normalizeLessonForFrontend(rawLesson, plan.currentDay);
 
-            // Add to database
             await learningPlansCollection.updateOne(
                 { _id: plan._id },
                 { 
@@ -1056,7 +1558,6 @@ app.get('/api/learning-plan/today/:email', async (req, res) => {
                 }
             );
             
-            // Update the plan object
             plan.lessons.push(currentLesson);
         }
 
@@ -1076,7 +1577,6 @@ app.get('/api/learning-plan/today/:email', async (req, res) => {
     }
 });
 
-// ---------- 3. COMPLETE Lesson (Submit Quiz) ----------
 app.post('/api/learning-plan/complete-lesson', async (req, res) => {
     try {
         const { userEmail, lessonDay, quizAnswers, notes } = req.body;
@@ -1100,7 +1600,6 @@ app.post('/api/learning-plan/complete-lesson', async (req, res) => {
             });
         }
 
-        // Find the lesson
         const lessonIndex = plan.lessons.findIndex(l => l.day === lessonDay);
         if (lessonIndex === -1) {
             return res.status(404).json({ 
@@ -1112,7 +1611,6 @@ app.post('/api/learning-plan/complete-lesson', async (req, res) => {
         const lesson = plan.lessons[lessonIndex];
         const quiz = lesson.quiz || [];
         
-        // Calculate score
         let correctCount = 0;
         const results = quiz.map((q, index) => {
             const userAnswer = quizAnswers[index];
@@ -1130,7 +1628,6 @@ app.post('/api/learning-plan/complete-lesson', async (req, res) => {
 
         const quizScore = quiz.length > 0 ? Math.round((correctCount / quiz.length) * 100) : 0;
 
-        // Update lesson
         const updatedLessons = [...plan.lessons];
         updatedLessons[lessonIndex] = {
             ...lesson,
@@ -1140,7 +1637,6 @@ app.post('/api/learning-plan/complete-lesson', async (req, res) => {
             completedAt: new Date().toISOString()
         };
 
-        // Calculate progress
         const completedDays = updatedLessons.filter(l => l.completed).length;
         const scoredLessons = updatedLessons.filter(l => l.quizScore !== null);
         const averageScore = scoredLessons.length > 0 
@@ -1149,10 +1645,8 @@ app.post('/api/learning-plan/complete-lesson', async (req, res) => {
         
         const passedQuizzes = scoredLessons.filter(l => l.quizScore >= 70).length;
 
-        // Check if plan is finished
         const planFinished = completedDays >= plan.totalDays;
 
-        // Update the plan
         const updateData = {
             lessons: updatedLessons,
             progress: {
@@ -1169,7 +1663,6 @@ app.post('/api/learning-plan/complete-lesson', async (req, res) => {
             updateData.isActive = false;
             updateData.completedAt = new Date().toISOString();
         } else {
-            // Move to next day if not finished
             const nextDay = lessonDay + 1;
             updateData.currentDay = nextDay;
         }
@@ -1179,20 +1672,16 @@ app.post('/api/learning-plan/complete-lesson', async (req, res) => {
             { $set: updateData }
         );
 
-        // Prepare response with next lesson if available
         let nextLesson = null;
         if (!planFinished) {
             const nextDay = lessonDay + 1;
-            // Check if next lesson already exists
             let nextLessonData = updatedLessons.find(l => l.day === nextDay);
             
             if (!nextLessonData) {
-                // Generate next lesson
                 console.log(`📚 Pre-generating day ${nextDay} lesson for next session...`);
                 const rawNextLesson = await generateDailyLesson(plan.jobRole, nextDay, plan.totalDays);
                 nextLessonData = normalizeLessonForFrontend(rawNextLesson, nextDay);
                 
-                // Add to database (for next time)
                 await learningPlansCollection.updateOne(
                     { _id: plan._id },
                     { $push: { lessons: nextLessonData } }
@@ -1224,7 +1713,6 @@ app.post('/api/learning-plan/complete-lesson', async (req, res) => {
     }
 });
 
-// ---------- 4. MOVE to Next Lesson ----------
 app.post('/api/learning-plan/next-lesson', async (req, res) => {
     try {
         const { userEmail } = req.body;
@@ -1251,7 +1739,6 @@ app.post('/api/learning-plan/next-lesson', async (req, res) => {
         const nextDay = plan.currentDay + 1;
         
         if (nextDay > plan.totalDays) {
-            // Plan is complete
             await learningPlansCollection.updateOne(
                 { _id: plan._id },
                 { 
@@ -1270,16 +1757,13 @@ app.post('/api/learning-plan/next-lesson', async (req, res) => {
             });
         }
 
-        // Check if next lesson exists
         let nextLesson = plan.lessons.find(l => l.day === nextDay);
         
         if (!nextLesson) {
-            // Generate next lesson
             console.log(`📚 Generating day ${nextDay} lesson for ${plan.jobRole}...`);
             const rawLesson = await generateDailyLesson(plan.jobRole, nextDay, plan.totalDays);
             nextLesson = normalizeLessonForFrontend(rawLesson, nextDay);
             
-            // Save to database
             await learningPlansCollection.updateOne(
                 { _id: plan._id },
                 { 
@@ -1291,7 +1775,6 @@ app.post('/api/learning-plan/next-lesson', async (req, res) => {
                 }
             );
         } else {
-            // Just update the current day
             await learningPlansCollection.updateOne(
                 { _id: plan._id },
                 { 
@@ -1375,11 +1858,10 @@ app.post('/api/cover-letter/generate', async (req, res) => {
     }
 });
 
-// Regenerate — same data, fresh AI output
 app.post('/api/cover-letter/:id/regenerate', async (req, res) => {
     try {
         const { id } = req.params;
-        const { tone } = req.body; // allow changing tone on regenerate
+        const { tone } = req.body;
 
         const existing = await coverLettersCollection.findOne({ _id: new ObjectId(id) });
         if (!existing) {
@@ -1401,7 +1883,6 @@ app.post('/api/cover-letter/:id/regenerate', async (req, res) => {
     }
 });
 
-// Edit — save manually edited content
 app.patch('/api/cover-letter/:id', async (req, res) => {
     try {
         const { id } = req.params;
@@ -1433,8 +1914,6 @@ app.get('/api/cover-letters/:email', async (req, res) => {
         res.status(500).json({ success: false, message: 'Failed to fetch cover letters' });
     }
 });
-
-
 
 app.delete('/api/cover-letter/:id', async (req, res) => {
     try {
@@ -1492,8 +1971,6 @@ app.post("/api/generate-questions", async (req, res) => {
         });
     }
 });
-
-
 
 // ===== APPLICATION ROUTES =====
 app.post("/application", async (req, res) => {
@@ -1724,9 +2201,6 @@ async function sendDailyRemindersToAll() {
         console.error('Error in sendDailyRemindersToAll:', error);
     }
 }
-
-
-
 
 // ===== ROOT ROUTE =====
 app.get("/", (req, res) => {
