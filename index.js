@@ -2207,11 +2207,10 @@ app.get("/", (req, res) => {
     res.send("🚀 CareerTrack AI Server Running");
 });
 
-// ===== START SERVER =====
-app.listen(port, () => {
-    console.log(`🚀 Server running on port ${port}`);
-    console.log('🤖 AI Interview Reminder System Active');
-    console.log('📅 Daily reminders at 7:00 AM, 9:00 AM, 12:00 PM, 3:00 PM');
-    console.log('📄 AI Resume Review System Active');
-    console.log('📚 AI Daily Learning Plan System Active');
-});
+if (require.main === module) {
+    app.listen(port, () => {
+        console.log(`🚀 Server running on port ${port}`);
+    });
+}
+
+module.exports = app;
