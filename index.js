@@ -60,9 +60,13 @@ const videoUpload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 20 * 1024 * 1024 },
     fileFilter: (req, file, cb) => {
+        const baseType = (file.mimetype || '').split(';')[0].trim().toLowerCase();
         const allowed = ['video/webm', 'video/mp4', 'video/ogg'];
-        if (allowed.includes(file.mimetype)) cb(null, true);
-        else cb(new Error('Only webm, mp4, or ogg video is allowed'), false);
+        if (allowed.includes(baseType)) {
+            cb(null, true);
+        } else {
+            cb(new Error(`Unsupported video type: ${file.mimetype}`), false);
+        }
     }
 });
 
@@ -217,16 +221,18 @@ function clampScore(n) {
 }
 
 // ==================== MOCK INTERVIEW ROUTES ====================
-function registerMockInterviewRoutes(app, collection) {
-    // Setup interview - generate questions
+function registerMockInterviewRoutes(app) {
     app.post('/api/mock-interview/setup', async (req, res) => {
         try {
+            if (!mockInterviewsCollection) {
+                return res.status(503).json({ success: false, message: 'Database not ready yet, please retry in a moment' });
+            }
             const { userEmail, jobRole, experienceLevel, interviewType, difficulty, questionCount } = req.body;
-            
+ 
             if (!userEmail || !jobRole) {
                 return res.status(400).json({ success: false, message: 'userEmail and jobRole are required' });
             }
-
+ 
             const questions = await generateMockInterviewQuestions({
                 jobRole,
                 experienceLevel: experienceLevel || 'Mid',
@@ -234,7 +240,7 @@ function registerMockInterviewRoutes(app, collection) {
                 difficulty: difficulty || 'Medium',
                 questionCount: questionCount || 6
             });
-
+ 
             const interviewDoc = {
                 userEmail,
                 jobRole,
@@ -247,10 +253,10 @@ function registerMockInterviewRoutes(app, collection) {
                 startedAt: new Date().toISOString(),
                 createdAt: new Date()
             };
-
-            const result = await collection.insertOne(interviewDoc);
+ 
+            const result = await mockInterviewsCollection.insertOne(interviewDoc);
             interviewDoc._id = result.insertedId;
-
+ 
             res.json({ success: true, data: interviewDoc });
         } catch (error) {
             console.error('❌ Setup interview error:', error);
@@ -258,31 +264,264 @@ function registerMockInterviewRoutes(app, collection) {
         }
     });
 
-    // Analyze answer with video
+    // FIXED: analyze-answer route with better error handling
     app.post('/api/mock-interview/:id/analyze-answer', videoUpload.single('video'), async (req, res) => {
         try {
-            const { id } = req.params;
-            const { questionIndex, clientHeuristics } = req.body;
+            console.log(`🔍 Analyzing answer for interview: ${req.params.id}`);
             
-            if (!req.file) {
-                return res.status(400).json({ success: false, message: 'No video file uploaded' });
+            if (!mockInterviewsCollection) {
+                console.error('❌ mockInterviewsCollection not initialized');
+                return res.status(503).json({ 
+                    success: false, 
+                    message: 'Database not ready yet, please retry in a moment' 
+                });
             }
 
-            const interview = await collection.findOne({ _id: new ObjectId(id) });
+            const { id } = req.params;
+            const { questionIndex, clientHeuristics } = req.body;
+
+            if (!req.file) {
+                console.error('❌ No video file uploaded');
+                return res.status(400).json({ 
+                    success: false, 
+                    message: 'No video file uploaded' 
+                });
+            }
+
+            console.log(`📹 Video received: ${req.file.size} bytes, type: ${req.file.mimetype}`);
+
+            const interview = await mockInterviewsCollection.findOne({ _id: new ObjectId(id) });
             if (!interview) {
-                return res.status(404).json({ success: false, message: 'Interview not found' });
+                console.error(`❌ Interview not found: ${id}`);
+                return res.status(404).json({ 
+                    success: false, 
+                    message: 'Interview not found' 
+                });
             }
 
             const idx = parseInt(questionIndex);
             if (idx < 0 || idx >= interview.questions.length) {
-                return res.status(400).json({ success: false, message: 'Invalid question index' });
+                console.error(`❌ Invalid question index: ${idx}, total: ${interview.questions.length}`);
+                return res.status(400).json({ 
+                    success: false, 
+                    message: 'Invalid question index' 
+                });
             }
 
             const question = interview.questions[idx];
             const videoBuffer = req.file.buffer;
             const mimeType = req.file.mimetype;
 
-            // Analyze with Gemini
+            console.log(`🤖 Analyzing with Gemini for question ${idx + 1}...`);
+            
+            try {
+                const geminiScores = await analyzeAnswerVideoWithGemini({
+                    videoBuffer,
+                    mimeType,
+                    question: question.question,
+                    jobRole: interview.jobRole,
+                    idealAnswerPoints: question.idealAnswerPoints || []
+                });
+
+                const heuristics = clientHeuristics ? JSON.parse(clientHeuristics) : {};
+                const mergedScores = mergeAnswerScores(geminiScores, heuristics);
+
+                const answerData = {
+                    questionIndex: idx,
+                    question: question.question,
+                    scores: mergedScores,
+                    analyzedAt: new Date().toISOString()
+                };
+
+                await mockInterviewsCollection.updateOne(
+                    { _id: new ObjectId(id) },
+                    { $push: { answers: answerData } }
+                );
+
+                console.log(`✅ Answer ${idx + 1} analyzed successfully`);
+                res.json({ success: true, data: answerData });
+                
+            } catch (geminiError) {
+                console.error('❌ Gemini analysis error:', geminiError);
+                // Return fallback analysis instead of failing
+                const fallbackScores = getFallbackAnswerAnalysis();
+                
+                const heuristics = clientHeuristics ? JSON.parse(clientHeuristics) : {};
+                const mergedScores = mergeAnswerScores(fallbackScores, heuristics);
+
+                const answerData = {
+                    questionIndex: idx,
+                    question: question.question,
+                    scores: mergedScores,
+                    analyzedAt: new Date().toISOString(),
+                    isFallback: true
+                };
+
+                await mockInterviewsCollection.updateOne(
+                    { _id: new ObjectId(id) },
+                    { $push: { answers: answerData } }
+                );
+
+                res.json({ success: true, data: answerData, warning: 'Used fallback analysis' });
+            }
+        } catch (error) {
+            console.error('❌ Analyze answer error:', error);
+            res.status(500).json({ 
+                success: false, 
+                message: error.message,
+                stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
+            });
+        }
+    });
+ 
+    app.post('/api/mock-interview/:id/finish', async (req, res) => {
+        try {
+            if (!mockInterviewsCollection) {
+                return res.status(503).json({ success: false, message: 'Database not ready yet, please retry in a moment' });
+            }
+            const { id } = req.params;
+ 
+            const interview = await mockInterviewsCollection.findOne({ _id: new ObjectId(id) });
+            if (!interview) {
+                return res.status(404).json({ success: false, message: 'Interview not found' });
+            }
+ 
+            const summary = await generateOverallSummary(interview);
+            const overallScores = computeOverallScores(interview.answers || []);
+ 
+            const report = {
+                overallScores,
+                summary,
+                completedAt: new Date().toISOString()
+            };
+ 
+            await mockInterviewsCollection.updateOne(
+                { _id: new ObjectId(id) },
+                { $set: { status: 'completed', report, completedAt: new Date().toISOString() } }
+            );
+ 
+            res.json({ success: true, data: report });
+        } catch (error) {
+            console.error('❌ Finish interview error:', error);
+            res.status(500).json({ success: false, message: error.message });
+        }
+    });
+
+    // ===== SUGGESTED ROLE FOR MOCK INTERVIEW =====
+    app.get('/api/mock-interview/suggested-role/:email', async (req, res) => {
+        try {
+            const { email } = req.params;
+            console.log(`🔍 Fetching suggested role for: ${email}`);
+            
+            if (!applicationsCollection) {
+                console.error('❌ applicationsCollection not initialized');
+                return res.status(503).json({ 
+                    success: false, 
+                    message: 'Database not ready' 
+                });
+            }
+
+            const apps = await applicationsCollection.find({
+                userEmail: email,
+                status: 'Interview',
+                interviewCompleted: { $ne: true }
+            }).toArray();
+
+            console.log(`📋 Found ${apps.length} upcoming interviews for ${email}`);
+
+            if (!apps.length) {
+                return res.json({ success: true, data: null });
+            }
+
+            const withDays = await Promise.all(apps.map(async a => {
+                const dateValue = getInterviewDate(a);
+                if (!dateValue) return null;
+                const { daysLeft } = await analyzeInterviewDate(dateValue);
+                return { app: a, daysLeft };
+            }));
+
+            const upcoming = withDays
+                .filter(x => x && x.daysLeft >= 0)
+                .sort((a, b) => a.daysLeft - b.daysLeft);
+
+            if (!upcoming.length) {
+                return res.json({ success: true, data: null });
+            }
+
+            const best = upcoming[0];
+            console.log(`✅ Suggested role: ${best.app.jobRole} at ${best.app.companyName} (${best.daysLeft} days left)`);
+            
+            res.json({
+                success: true,
+                data: {
+                    applicationId: best.app._id,
+                    jobRole: getJobRole(best.app),
+                    companyName: best.app.companyName,
+                    interviewDate: getInterviewDate(best.app),
+                    daysLeft: best.daysLeft
+                }
+            });
+        } catch (error) {
+            console.error('❌ Suggested role error:', error);
+            res.status(500).json({ 
+                success: false, 
+                message: error.message,
+                stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
+            });
+        }
+    });
+}
+
+app.post('/api/mock-interview/:id/analyze-answer', videoUpload.single('video'), async (req, res) => {
+    try {
+        console.log(`🔍 Analyzing answer for interview: ${req.params.id}`);
+        
+        if (!mockInterviewsCollection) {
+            console.error('❌ mockInterviewsCollection not initialized');
+            return res.status(503).json({ 
+                success: false, 
+                message: 'Database not ready yet, please retry in a moment' 
+            });
+        }
+
+        const { id } = req.params;
+        const { questionIndex, clientHeuristics } = req.body;
+
+        if (!req.file) {
+            console.error('❌ No video file uploaded');
+            return res.status(400).json({ 
+                success: false, 
+                message: 'No video file uploaded' 
+            });
+        }
+
+        console.log(`📹 Video received: ${req.file.size} bytes, type: ${req.file.mimetype}`);
+
+        const interview = await mockInterviewsCollection.findOne({ _id: new ObjectId(id) });
+        if (!interview) {
+            console.error(`❌ Interview not found: ${id}`);
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Interview not found' 
+            });
+        }
+
+        const idx = parseInt(questionIndex);
+        if (idx < 0 || idx >= interview.questions.length) {
+            console.error(`❌ Invalid question index: ${idx}, total: ${interview.questions.length}`);
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Invalid question index' 
+            });
+        }
+
+        const question = interview.questions[idx];
+        const videoBuffer = req.file.buffer;
+        const mimeType = req.file.mimetype;
+
+        console.log(`🤖 Analyzing with Gemini for question ${idx + 1}...`);
+        
+        try {
             const geminiScores = await analyzeAnswerVideoWithGemini({
                 videoBuffer,
                 mimeType,
@@ -291,7 +530,6 @@ function registerMockInterviewRoutes(app, collection) {
                 idealAnswerPoints: question.idealAnswerPoints || []
             });
 
-            // Merge with client heuristics
             const heuristics = clientHeuristics ? JSON.parse(clientHeuristics) : {};
             const mergedScores = mergeAnswerScores(geminiScores, heuristics);
 
@@ -302,51 +540,56 @@ function registerMockInterviewRoutes(app, collection) {
                 analyzedAt: new Date().toISOString()
             };
 
-            // Update interview with answer
-            await collection.updateOne(
+            await mockInterviewsCollection.updateOne(
                 { _id: new ObjectId(id) },
                 { $push: { answers: answerData } }
             );
 
+            console.log(`✅ Answer ${idx + 1} analyzed successfully`);
             res.json({ success: true, data: answerData });
-        } catch (error) {
-            console.error('❌ Analyze answer error:', error);
-            res.status(500).json({ success: false, message: error.message });
-        }
-    });
-
-    // Finish interview
-    app.post('/api/mock-interview/:id/finish', async (req, res) => {
-        try {
-            const { id } = req.params;
             
-            const interview = await collection.findOne({ _id: new ObjectId(id) });
-            if (!interview) {
-                return res.status(404).json({ success: false, message: 'Interview not found' });
-            }
+        } catch (geminiError) {
+            console.error('❌ Gemini analysis error:', geminiError);
+            // Return fallback analysis instead of failing
+            const fallbackScores = {
+                communication: 70,
+                speakingClarity: 70,
+                voiceConfidence: 70,
+                answerQuality: 65,
+                fillerWordCount: 0,
+                transcriptSummary: 'Analysis unavailable — using baseline estimate.',
+                feedback: ['Try to structure your answer with a clear beginning, middle, and end.', 'Practice reducing filler words like "um" and "uh".']
+            };
+            
+            const heuristics = clientHeuristics ? JSON.parse(clientHeuristics) : {};
+            const mergedScores = mergeAnswerScores(fallbackScores, heuristics);
 
-            // Generate overall summary
-            const summary = await generateOverallSummary(interview);
-            const overallScores = computeOverallScores(interview.answers || []);
-
-            const report = {
-                overallScores,
-                summary,
-                completedAt: new Date().toISOString()
+            const answerData = {
+                questionIndex: idx,
+                question: question.question,
+                scores: mergedScores,
+                analyzedAt: new Date().toISOString(),
+                isFallback: true
             };
 
-            await collection.updateOne(
+            await mockInterviewsCollection.updateOne(
                 { _id: new ObjectId(id) },
-                { $set: { status: 'completed', report, completedAt: new Date().toISOString() } }
+                { $push: { answers: answerData } }
             );
 
-            res.json({ success: true, data: report });
-        } catch (error) {
-            console.error('❌ Finish interview error:', error);
-            res.status(500).json({ success: false, message: error.message });
+            res.json({ success: true, data: answerData, warning: 'Used fallback analysis' });
         }
-    });
-}
+    } catch (error) {
+        console.error('❌ Analyze answer error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: error.message,
+            stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
+        });
+    }
+});
+
+
 
 // ==================== MOCK INTERVIEW FUNCTIONS ====================
 const INTERVIEW_TYPE_MIX = {
@@ -423,9 +666,16 @@ function getFallbackMockQuestions(jobRole, count) {
 }
 
 async function analyzeAnswerVideoWithGemini({ videoBuffer, mimeType, question, jobRole, idealAnswerPoints }) {
-    const base64Video = videoBuffer.toString('base64');
+    try {
+        const base64Video = videoBuffer.toString('base64');
+        
+        // Check if video is too large
+        if (base64Video.length > 20 * 1024 * 1024) {
+            console.warn('⚠️ Video too large for Gemini analysis');
+            return getFallbackAnswerAnalysis();
+        }
 
-    const prompt = `
+        const prompt = `
 You are an expert interview coach. Watch and listen to this video of a candidate answering an interview
 question for a "${jobRole}" position.
 
@@ -433,16 +683,27 @@ QUESTION ASKED: "${question}"
 ${idealAnswerPoints && idealAnswerPoints.length ? `WHAT A STRONG ANSWER SHOULD COVER: ${idealAnswerPoints.join('; ')}` : ''}
 
 Evaluate the candidate's SPOKEN answer only (do not comment on appearance/visuals — that's assessed separately).
+
+IMPORTANT — pay close attention to how much the candidate actually said:
+- A short, vague, or one-line answer should score LOWER on answerQuality and communication,
+  even if technically correct, because it shows lack of elaboration.
+- A thorough answer with specific examples, structure, and reasoning should score higher.
+- In "feedback", explicitly name what depth/detail is missing (e.g. "you gave a one-sentence
+  answer without an example — try explaining a real project where you applied this") rather
+  than generic advice.
+
 Score each category 0-100:
 - communication: fluency, grammar, vocabulary, sentence structure
 - speakingClarity: pace, pronunciation clarity, use of filler words (uh/um/like)
 - voiceConfidence: how confident/steady the voice/tone sounds
-- answerQuality: relevance to the question, accuracy, completeness, structure
+- answerQuality: relevance to the question, accuracy, completeness, and DEPTH of explanation
 
 Also estimate:
 - fillerWordCount: rough count of filler words used
+- wordCountEstimate: rough estimate of how many words the candidate spoke
 - transcriptSummary: 1-2 sentence summary of what they actually said
-- feedback: 2-3 short, specific, actionable coaching tips
+- feedback: 2-3 short, specific, actionable coaching tips — reference the actual depth/length
+  of their answer and what to add next time (e.g. missing example, missing structure, too brief)
 
 Return ONLY this JSON, no other text:
 {
@@ -451,18 +712,27 @@ Return ONLY this JSON, no other text:
   "voiceConfidence": 0,
   "answerQuality": 0,
   "fillerWordCount": 0,
+  "wordCountEstimate": 0,
   "transcriptSummary": "",
   "feedback": ["", ""]
 }
 `;
 
-    try {
+        console.log(`🤖 Sending ${Math.round(base64Video.length / 1024)}KB video to Gemini...`);
+        
         const text = await generateWithGeminiMultimodal([
             { inlineData: { mimeType, data: base64Video } },
             { text: prompt }
         ]);
+        
+        console.log('📝 Gemini response received, parsing...');
+        
         const jsonMatch = text.match(/\{[\s\S]*\}/);
-        if (!jsonMatch) return getFallbackAnswerAnalysis();
+        if (!jsonMatch) {
+            console.warn('⚠️ No JSON found in Gemini response');
+            return getFallbackAnswerAnalysis();
+        }
+        
         const parsed = JSON.parse(jsonMatch[0]);
         return {
             communication: clampScore(parsed.communication),
@@ -470,6 +740,7 @@ Return ONLY this JSON, no other text:
             voiceConfidence: clampScore(parsed.voiceConfidence),
             answerQuality: clampScore(parsed.answerQuality),
             fillerWordCount: Number(parsed.fillerWordCount) || 0,
+            wordCountEstimate: Number(parsed.wordCountEstimate) || 0,
             transcriptSummary: parsed.transcriptSummary || '',
             feedback: Array.isArray(parsed.feedback) ? parsed.feedback : []
         };
@@ -477,6 +748,23 @@ Return ONLY this JSON, no other text:
         console.error('❌ Gemini video analysis error:', error.message);
         return getFallbackAnswerAnalysis();
     }
+}
+
+function getFallbackAnswerAnalysis() {
+    return {
+        communication: 70, 
+        speakingClarity: 70, 
+        voiceConfidence: 70, 
+        answerQuality: 65,
+        fillerWordCount: 0,
+        wordCountEstimate: 0,
+        transcriptSummary: 'Analysis unavailable — using baseline estimate.',
+        feedback: [
+            'Try to structure your answer with a clear beginning, middle, and end.',
+            'Practice reducing filler words like "um" and "uh".',
+            'Add specific examples to support your points.'
+        ]
+    };
 }
 
 function getFallbackAnswerAnalysis() {
@@ -1276,10 +1564,9 @@ function getDefaultQuiz(day) {
 
 // ==================== ROUTES ====================
 
-// Register mock interview routes if collection exists
-if (mockInterviewsCollection) {
-    registerMockInterviewRoutes(app, mockInterviewsCollection);
-}
+
+ registerMockInterviewRoutes(app);
+
 
 // ===== RESUME ROUTES =====
 app.post("/api/resume/upload", upload.single('resume'), async (req, res) => {
@@ -2206,6 +2493,16 @@ async function sendDailyRemindersToAll() {
 app.get("/", (req, res) => {
     res.send("🚀 CareerTrack AI Server Running");
 });
+
+app.use((err, req, res, next) => {
+    console.error('❌ Unhandled server error:', err);
+    if (res.headersSent) return next(err);
+    res.status(err.status || 500).json({
+        success: false,
+        message: err.message || 'Internal server error'
+    });
+});
+
 
 if (require.main === module) {
     app.listen(port, () => {
