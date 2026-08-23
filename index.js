@@ -2202,20 +2202,20 @@ app.get('/api/cover-letters/:email', async (req, res) => {
     }
 });
 
-app.delete('/api/cover-letter/:id', async (req, res) => {
-    try {
-        const { id } = req.params;
-        const result = await coverLettersCollection.deleteOne({ _id: new ObjectId(id) });
-        if (result.deletedCount === 1) {
-            res.json({ success: true, message: 'Cover letter deleted' });
-        } else {
-            res.status(404).json({ success: false, message: 'Cover letter not found' });
-        }
-    } catch (error) {
-        console.error('Error deleting cover letter:', error);
-        res.status(500).json({ success: false, message: 'Failed to delete cover letter' });
-    }
-});
+// app.delete('/api/cover-letter/:id', async (req, res) => {
+//     try {
+//         const { id } = req.params;
+//         const result = await coverLettersCollection.deleteOne({ _id: new ObjectId(id) });
+//         if (result.deletedCount === 1) {
+//             res.json({ success: true, message: 'Cover letter deleted' });
+//         } else {
+//             res.status(404).json({ success: false, message: 'Cover letter not found' });
+//         }
+//     } catch (error) {
+//         console.error('Error deleting cover letter:', error);
+//         res.status(500).json({ success: false, message: 'Failed to delete cover letter' });
+//     }
+// });
 
 app.post('/api/cover-letter/upload-photo', uploadImage.single('photo'), async (req, res) => {
     try {
