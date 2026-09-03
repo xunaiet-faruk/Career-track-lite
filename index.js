@@ -614,7 +614,7 @@ Generate EXACTLY ${count} interview questions, roughly matching this mix (adjust
 
 For each question also return:
 - "category": one of "Technical", "Behavioral", "Situational"
-- "suggestedTimeSeconds": a fair amount of time to answer well (60-180), scaled to ${difficulty || 'Medium'} difficulty
+- "suggestedTimeSeconds": always exactly 40
 - "idealAnswerPoints": 2-3 short bullet strings on what a strong answer should cover (for later grading, NOT shown to the candidate while answering)
 
 Return ONLY a JSON array, no other text:
@@ -631,14 +631,13 @@ Return ONLY a JSON array, no other text:
         const parsed = JSON.parse(jsonMatch[0]);
         const valid = parsed.filter(q => q.question && typeof q.question === 'string');
         if (valid.length < Math.min(3, count)) return getFallbackMockQuestions(jobRole, count);
-
-        return valid.slice(0, count).map((q, i) => ({
-            index: i,
-            question: q.question,
-            category: q.category || 'Behavioral',
-            suggestedTimeSeconds: Number(q.suggestedTimeSeconds) > 0 ? Number(q.suggestedTimeSeconds) : 120,
-            idealAnswerPoints: Array.isArray(q.idealAnswerPoints) ? q.idealAnswerPoints : []
-        }));
+return valid.slice(0, count).map((q, i) => ({
+    index: i,
+    question: q.question,
+    category: q.category || 'Behavioral',
+    suggestedTimeSeconds: 40, // ফিক্সড ৪০ সেকেন্ড — AI যাই দিক, ওভাররাইড
+    idealAnswerPoints: Array.isArray(q.idealAnswerPoints) ? q.idealAnswerPoints : []
+}));
     } catch (error) {
         console.error('❌ Mock interview question generation error:', error.message);
         return getFallbackMockQuestions(jobRole, count);
@@ -660,9 +659,9 @@ function getFallbackMockQuestions(jobRole, count) {
         { question: `Describe your ideal team and work environment.`, category: 'Behavioral' },
         { question: `How do you handle receiving critical feedback on your work?`, category: 'Behavioral' }
     ];
-    return base.slice(0, count).map((q, i) => ({
-        index: i, question: q.question, category: q.category, suggestedTimeSeconds: 120, idealAnswerPoints: []
-    }));
+return base.slice(0, count).map((q, i) => ({
+    index: i, question: q.question, category: q.category, suggestedTimeSeconds: 40, idealAnswerPoints: []
+}));
 }
 
 async function analyzeAnswerVideoWithGemini({ videoBuffer, mimeType, question, jobRole, idealAnswerPoints }) {
